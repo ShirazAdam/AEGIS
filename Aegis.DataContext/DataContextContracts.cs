@@ -372,14 +372,14 @@ public sealed record DataAuthorisationRequest
     public DataAccessOperation Operation { get; }
     public IReadOnlyList<DataSourceReference> Sources { get; }
     public IReadOnlyList<Guid> AssetIds { get; }
-    public IReadOnlyList<Guid> FieldIds { get; }
+    public IReadOnlyList<DataFieldReference> Fields { get; }
 
     public DataAuthorisationRequest(
         DataAccessScope scope,
         DataAccessOperation operation,
         IEnumerable<DataSourceReference>? sources = null,
         IEnumerable<Guid>? assetIds = null,
-        IEnumerable<Guid>? fieldIds = null)
+        IEnumerable<DataFieldReference>? fields = null)
     {
         Scope = scope ?? throw new ArgumentNullException(nameof(scope));
         if (!Enum.IsDefined(operation))
@@ -390,10 +390,16 @@ public sealed record DataAuthorisationRequest
         Operation = operation;
         Sources = DataContextValidation.Snapshot(sources);
         AssetIds = DataContextValidation.Snapshot(assetIds);
-        FieldIds = DataContextValidation.Snapshot(fieldIds);
-        if (AssetIds.Any(id => id == Guid.Empty) || FieldIds.Any(id => id == Guid.Empty))
+        Fields = DataContextValidation.Snapshot(fields);
+        if (AssetIds.Any(id => id == Guid.Empty) ||
+            Fields.Any(field => field.AssetId == Guid.Empty || field.FieldId == Guid.Empty))
         {
-            throw new ArgumentException("Requested asset and field identifiers must not be empty.");
+            throw new ArgumentException("Requested asset and field references must not be empty.");
+        }
+
+        if (Fields.Any(field => !AssetIds.Contains(field.AssetId)))
+        {
+            throw new ArgumentException("Every requested field must belong to a requested asset.", nameof(fields));
         }
     }
 }

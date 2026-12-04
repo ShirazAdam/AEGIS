@@ -3,6 +3,8 @@
   <ItemGroup>
     <ProjectReference Include="..\Aegis.Core\Aegis.Core.csproj" />
     <ProjectReference Include="..\Aegis.Abstractions\Aegis.Abstractions.csproj" />
+    <ProjectReference Include="..\Aegis.DataContext\Aegis.DataContext.csproj" />
+    <ProjectReference Include="..\Aegis.ExecutionGraph\Aegis.ExecutionGraph.csproj" />
   </ItemGroup>
 
   <PropertyGroup>

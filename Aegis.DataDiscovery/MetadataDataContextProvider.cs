@@ -20,18 +20,18 @@ public sealed class MetadataDataContextProvider : IDataContextProvider
         ArgumentNullException.ThrowIfNull(request);
         cancellationToken.ThrowIfCancellationRequested();
 
-        var decision = await _authoriser.AuthoriseAsync(
+        var assetDecision = await _authoriser.AuthoriseAsync(
             new DataAuthorisationRequest(
                 request.Scope,
                 DataAccessOperation.GenerateContext,
                 assetIds: request.AssetIds),
             cancellationToken);
         DataDiscoveryService.EnsureMatchingDecision(
-            decision,
+            assetDecision,
             request.Scope,
             DataAccessOperation.GenerateContext);
 
-        if (!decision.IsAllowed)
+        if (!assetDecision.IsAllowed)
         {
             return new DataContextDocument(
                 Array.Empty<DataContextAsset>(),
@@ -43,7 +43,7 @@ public sealed class MetadataDataContextProvider : IDataContextProvider
         }
 
         var authorisedIds = request.AssetIds
-            .Where(decision.AllowedAssetIds.Contains)
+            .Where(assetDecision.AllowedAssetIds.Contains)
             .Take(request.MaximumAssets)
             .ToArray();
         var omittedAssets = request.AssetIds.Count - authorisedIds.Length;
@@ -77,12 +77,36 @@ public sealed class MetadataDataContextProvider : IDataContextProvider
         }
 
         omittedAssets += authorisedIds.Length - assetsById.Count;
-        var eligibleAssets = request.AssetIds
-            .Where(id => assetsById.ContainsKey(id))
-            .Select(id => assetsById[id])
-            .Where(asset => IsClassificationAllowed(asset.Classification, decision.MaximumClassification))
+        var fieldReferences = assetsById.Values
+            .SelectMany(asset => asset.Fields.Select(field => new DataFieldReference(asset.Id, field.Id)))
             .ToArray();
-        omittedAssets += assetsById.Count - eligibleAssets.Length;
+        var fieldDecision = fieldReferences.Length == 0
+            ? assetDecision
+            : await _authoriser.AuthoriseAsync(
+                new DataAuthorisationRequest(
+                    request.Scope,
+                    DataAccessOperation.GenerateContext,
+                    assetIds: assetsById.Keys,
+                    fields: fieldReferences),
+                cancellationToken);
+        DataDiscoveryService.EnsureMatchingDecision(
+            fieldDecision,
+            request.Scope,
+            DataAccessOperation.GenerateContext);
+
+        var permittedAssetIds = fieldDecision.IsAllowed
+            ? assetsById.Keys.Where(fieldDecision.AllowedAssetIds.Contains).ToHashSet()
+            : new HashSet<Guid>();
+        omittedAssets += assetsById.Count - permittedAssetIds.Count;
+        var maximumClassification = (DataClassification)Math.Min(
+            (int)assetDecision.MaximumClassification,
+            (int)fieldDecision.MaximumClassification);
+        var eligibleAssets = request.AssetIds
+            .Where(id => assetsById.ContainsKey(id) && permittedAssetIds.Contains(id))
+            .Select(id => assetsById[id])
+            .Where(asset => IsClassificationAllowed(asset.Classification, maximumClassification))
+            .ToArray();
+        omittedAssets += permittedAssetIds.Count - eligibleAssets.Length;
 
         var fieldSelections = new Dictionary<Guid, IDataField[]>();
         var visibleFieldReferences = new HashSet<DataFieldReference>();
@@ -93,8 +117,8 @@ public sealed class MetadataDataContextProvider : IDataContextProvider
             var selectedFields = new List<IDataField>();
             foreach (var field in asset.Fields)
             {
-                if (!decision.AllowedFields.Contains(new DataFieldReference(asset.Id, field.Id)) ||
-                    !IsClassificationAllowed(field.Classification, decision.MaximumClassification) ||
+                if (!fieldDecision.AllowedFields.Contains(new DataFieldReference(asset.Id, field.Id)) ||
+                    !IsClassificationAllowed(field.Classification, maximumClassification) ||
                     fieldsRemaining == 0)
                 {
                     omittedFields++;
