@@ -33,6 +33,8 @@ public sealed class ConversationState
     [Id(2)] public Guid ExecutionId { get; set; }
     [Id(3)] public long Version { get; set; }
     [Id(4)] public long TurnCount { get; set; }
+    [Id(5)] public Dictionary<string, RuntimeAgentSessionSnapshot> AgentSessions { get; set; } =
+        new(StringComparer.Ordinal);
 }
 
 public sealed class ConversationGrain(
@@ -133,6 +135,280 @@ public sealed class ConversationGrain(
                 var turns = await ReadTurnsAsync(tenantId, executionId, conversationId, cancellationToken);
                 return Snapshot(current, turns);
             });
+    }
+
+    public async Task<RuntimeAgentSessionSnapshot?> GetAgentSessionAsync(
+        Guid tenantId,
+        Guid executionId,
+        string agentId)
+    {
+        var (keyTenantId, conversationId) = RuntimeGrainKey.Parse(this.GetPrimaryKeyString());
+        ValidateKey(tenantId, executionId, keyTenantId, conversationId);
+        ValidateAgentId(agentId);
+
+        return await authorizer.ExecuteAsync(
+            tenantId,
+            executionId,
+            RuntimeEntityKind.Conversation,
+            conversationId,
+            write: false,
+            _ =>
+            {
+                var current = state.State;
+                ValidateConversationState(current, tenantId, executionId, conversationId);
+                var sessions = current.AgentSessions;
+                if (sessions is null || !sessions.TryGetValue(agentId, out var session))
+                {
+                    return ValueTask.FromResult<RuntimeAgentSessionSnapshot?>(null);
+                }
+
+                if (session.TenantId != tenantId ||
+                    session.ConversationId != conversationId ||
+                    session.ExecutionId != executionId ||
+                    !StringComparer.Ordinal.Equals(session.AgentId, agentId) ||
+                    session.Version <= 0 ||
+                    session.OccurredAt == default)
+                {
+                    throw new InvalidOperationException("Persisted agent session state does not match its tenant-scoped key.");
+                }
+
+                return ValueTask.FromResult<RuntimeAgentSessionSnapshot?>(session);
+            });
+    }
+
+    public async Task<RuntimeAgentSessionSnapshot> SaveAgentSessionAsync(
+        Guid tenantId,
+        Guid executionId,
+        string agentId,
+        long expectedVersion,
+        string serialisedState,
+        DateTimeOffset occurredAt)
+    {
+        var (keyTenantId, conversationId) = RuntimeGrainKey.Parse(this.GetPrimaryKeyString());
+        ValidateKey(tenantId, executionId, keyTenantId, conversationId);
+        ValidateAgentId(agentId);
+        ValidateAgentSession(serialisedState, expectedVersion, occurredAt);
+
+        return await authorizer.ExecuteAsync(
+            tenantId,
+            executionId,
+            RuntimeEntityKind.Conversation,
+            conversationId,
+            write: true,
+            async cancellationToken =>
+            {
+                var current = state.State;
+                ValidateConversationState(current, tenantId, executionId, conversationId);
+                var sessions = current.AgentSessions ??
+                    new Dictionary<string, RuntimeAgentSessionSnapshot>(StringComparer.Ordinal);
+                var currentVersion = sessions.TryGetValue(agentId, out var existing)
+                    ? existing.Version
+                    : 0;
+                var nextVersion = checked(expectedVersion + 1);
+                if (existing is not null &&
+                    existing.Version == nextVersion &&
+                    StringComparer.Ordinal.Equals(existing.SerialisedState, serialisedState))
+                {
+                    var retryOperationId = StableRuntimeId.AgentSessionOperation(conversationId, agentId, nextVersion);
+                    var retrySessionHash = Convert.ToHexString(
+                        System.Security.Cryptography.SHA256.HashData(
+                            System.Text.Encoding.UTF8.GetBytes(serialisedState)));
+                    var retryActorId = await authorizer.GetRequiredActorIdAsync(
+                        tenantId,
+                        executionId,
+                        cancellationToken);
+                    await AppendAgentSessionAuditAsync(
+                        tenantId,
+                        executionId,
+                        retryActorId,
+                        conversationId,
+                        agentId,
+                        nextVersion,
+                        retryOperationId,
+                        retrySessionHash,
+                        AuditEventPhase.Started,
+                        existing.OccurredAt,
+                        cancellationToken);
+                    await AppendAgentSessionAuditAsync(
+                        tenantId,
+                        executionId,
+                        retryActorId,
+                        conversationId,
+                        agentId,
+                        nextVersion,
+                        retryOperationId,
+                        retrySessionHash,
+                        AuditEventPhase.Completed,
+                        existing.OccurredAt,
+                        CancellationToken.None);
+                    return existing;
+                }
+
+                if (currentVersion != expectedVersion)
+                {
+                    throw new InvalidOperationException("The agent session version has changed.");
+                }
+
+                var safeTime = occurredAt.ToUniversalTime();
+                var snapshot = new RuntimeAgentSessionSnapshot(
+                    tenantId,
+                    conversationId,
+                    executionId,
+                    agentId,
+                    nextVersion,
+                    serialisedState,
+                    safeTime);
+                var operationId = StableRuntimeId.AgentSessionOperation(conversationId, agentId, nextVersion);
+                var sessionHash = Convert.ToHexString(
+                    System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(serialisedState)));
+                var actorId = await authorizer.GetRequiredActorIdAsync(tenantId, executionId, cancellationToken);
+
+                await AppendAgentSessionAuditAsync(
+                    tenantId,
+                    executionId,
+                    actorId,
+                    conversationId,
+                    agentId,
+                    nextVersion,
+                    operationId,
+                    sessionHash,
+                    AuditEventPhase.Started,
+                    safeTime,
+                    cancellationToken);
+
+                var updated = new ConversationState
+                {
+                    TenantId = tenantId,
+                    ConversationId = conversationId,
+                    ExecutionId = executionId,
+                    Version = current.Version,
+                    TurnCount = current.TurnCount,
+                    AgentSessions = new Dictionary<string, RuntimeAgentSessionSnapshot>(
+                        sessions,
+                        StringComparer.Ordinal)
+                };
+                updated.AgentSessions[agentId] = snapshot;
+                state.State = updated;
+                try
+                {
+                    await state.WriteStateAsync();
+                }
+                catch (Exception persistenceException)
+                {
+                    state.State = current;
+                    try
+                    {
+                        await AppendAgentSessionAuditAsync(
+                            tenantId,
+                            executionId,
+                            actorId,
+                            conversationId,
+                            agentId,
+                            nextVersion,
+                            operationId,
+                            sessionHash,
+                            AuditEventPhase.Failed,
+                            DateTimeOffset.UtcNow,
+                            CancellationToken.None);
+                    }
+                    catch (Exception auditException)
+                    {
+                        throw new AggregateException(
+                            "Agent session persistence failed and its terminal audit event could not be persisted.",
+                            persistenceException,
+                            auditException);
+                    }
+
+                    throw;
+                }
+
+                await AppendAgentSessionAuditAsync(
+                    tenantId,
+                    executionId,
+                    actorId,
+                    conversationId,
+                    agentId,
+                    nextVersion,
+                    operationId,
+                    sessionHash,
+                    AuditEventPhase.Completed,
+                    safeTime,
+                    CancellationToken.None);
+                return snapshot;
+            });
+    }
+
+    private async Task AppendAgentSessionAuditAsync(
+        Guid tenantId,
+        Guid executionId,
+        string actorId,
+        Guid conversationId,
+        string agentId,
+        long version,
+        Guid operationId,
+        string sessionHash,
+        AuditEventPhase phase,
+        DateTimeOffset occurredAt,
+        CancellationToken cancellationToken)
+    {
+        var eventId = StableRuntimeId.AgentSessionEvent(conversationId, agentId, version, phase);
+        await auditStore.AppendAsync(
+            AuditEvent.CreateUnpersisted(
+                eventId,
+                tenantId,
+                executionId,
+                AuditEventKind.Agent,
+                "AgentSessionPersistence",
+                actorId,
+                operationId,
+                phase,
+                occurredAt,
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["conversationId"] = conversationId.ToString("D"),
+                    ["agentId"] = agentId,
+                    ["sessionVersion"] = version.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    ["serialisedStateSha256"] = sessionHash
+                }),
+            cancellationToken);
+    }
+
+    private static void ValidateConversationState(
+        ConversationState current,
+        Guid tenantId,
+        Guid executionId,
+        Guid conversationId)
+    {
+        if (current.ConversationId != Guid.Empty &&
+            (current.TenantId != tenantId ||
+             current.ConversationId != conversationId ||
+             current.ExecutionId != executionId))
+        {
+            throw new InvalidOperationException("Persisted conversation state does not match its tenant-scoped key.");
+        }
+    }
+
+    private static void ValidateAgentId(string agentId)
+    {
+        if (string.IsNullOrWhiteSpace(agentId) || agentId.Length > 256)
+        {
+            throw new ArgumentException("Agent identifiers must contain between 1 and 256 characters.", nameof(agentId));
+        }
+    }
+
+    private static void ValidateAgentSession(string serialisedState, long expectedVersion, DateTimeOffset occurredAt)
+    {
+        if (string.IsNullOrWhiteSpace(serialisedState) || serialisedState.Length > 4_194_304 ||
+            expectedVersion < 0 || occurredAt == default)
+        {
+            throw new ArgumentException("Agent session state, version or timestamp is invalid.", nameof(serialisedState));
+        }
+
+        using var document = System.Text.Json.JsonDocument.Parse(serialisedState);
+        if (document.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object)
+        {
+            throw new ArgumentException("Serialised agent session state must be a JSON object.", nameof(serialisedState));
+        }
     }
 
     private async Task<AuditEvent?> FindTurnEventAsync(

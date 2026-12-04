@@ -1,8 +1,11 @@
 using Aegis.Audit;
+using Aegis.Agents;
 using Aegis.DataContext;
 using Aegis.ExecutionGraph;
 using Aegis.Governance;
 using Aegis.Orleans;
+using Aegis.Providers;
+using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Orleans.Hosting;
 using Orleans.TestingHost;
@@ -13,13 +16,15 @@ public sealed class OrleansRuntimeTests : IAsyncLifetime
 {
     private readonly InMemoryExecutionGraph _graph = new();
     private readonly InMemoryAuditEventStore _auditStore = new();
+    private readonly FaultInjectingAuditEventStore _grainAuditStore;
     private readonly TestCluster _cluster;
     private ExecutionScope _scope = null!;
 
     public OrleansRuntimeTests()
     {
         RuntimeTestServices.Graph = _graph;
-        RuntimeTestServices.AuditStore = _auditStore;
+        _grainAuditStore = new FaultInjectingAuditEventStore(_auditStore);
+        RuntimeTestServices.AuditStore = _grainAuditStore;
         var builder = new TestClusterBuilder();
         builder.AddSiloBuilderConfigurator<RuntimeSiloConfigurator>();
         _cluster = builder.Build();
@@ -211,6 +216,246 @@ public sealed class OrleansRuntimeTests : IAsyncLifetime
             DateTimeOffset.UtcNow,
             new Dictionary<string, string>()));
         Assert.NotNull(await graphGrain.GetNodeAsync(tenantId, executionId, nodeId));
+
+        var agentId = "conversation-agent";
+        var toolAgentId = "tool-agent";
+        var modelId = "test-model";
+        var identity = new ExecutionIdentity(
+            tenantId,
+            "integration-subject",
+            GovernanceActorKind.Human,
+            "runtime-integration-test");
+        var grant = new ExecutionScopeGrant(
+            identity,
+            permissions:
+            [
+                new GovernancePermission(GovernanceActions.InvokeTool, GovernanceResourceKind.Tool, "reports.read"),
+                new GovernancePermission(GovernanceActions.InvokeAgent, GovernanceResourceKind.Agent, agentId),
+                new GovernancePermission(GovernanceActions.InvokeAgent, GovernanceResourceKind.Agent, toolAgentId),
+                new GovernancePermission(GovernanceActions.SelectModel, GovernanceResourceKind.Model, modelId)
+            ],
+            resourceBoundaries:
+            [
+                new GovernanceResourceBoundary(GovernanceResourceKind.Tool, "reports.read"),
+                new GovernanceResourceBoundary(GovernanceResourceKind.Agent, agentId),
+                new GovernanceResourceBoundary(GovernanceResourceKind.Agent, toolAgentId),
+                new GovernanceResourceBoundary(GovernanceResourceKind.Model, modelId)
+            ]);
+        var agentScope = await new ScopeManager(
+            new FixedIdentityAccessor(identity),
+            new FixedGrantResolver(grant)).ResolveAsync(identity.TenantId, identity.SubjectId);
+        RuntimeTestServices.Scope = agentScope;
+
+        var agentPolicies = new StaticPolicyEngine(
+            [],
+            [],
+            [
+                new GovernancePolicy(
+                    "agent-framework-test",
+                    [
+                        new GovernancePolicyRule(
+                            "allow-conversation-agent",
+                            new GovernancePermission(GovernanceActions.InvokeAgent, GovernanceResourceKind.Agent, agentId),
+                            PolicyEffect.Allow,
+                            "AgentInvocationAllowed"),
+                        new GovernancePolicyRule(
+                            "allow-tool-test-agent",
+                            new GovernancePermission(GovernanceActions.InvokeAgent, GovernanceResourceKind.Agent, toolAgentId),
+                            PolicyEffect.Allow,
+                            "AgentInvocationAllowed"),
+                        new GovernancePolicyRule(
+                            "allow-test-model",
+                            new GovernancePermission(GovernanceActions.SelectModel, GovernanceResourceKind.Model, modelId),
+                            PolicyEffect.Allow,
+                            "ModelSelectionAllowed")
+                    ])
+            ]);
+        var operationExecutor = new GovernedOperationExecutor(
+            new AuthorisationService(
+                agentPolicies,
+                new ExecutionGraphAuthorisationAuditSink(_graph, _auditStore)),
+            _auditStore);
+        var agentFactory = new AgentFrameworkAgentFactory(
+            new TestExecutionScopeAccessor(),
+            operationExecutor,
+            _auditStore,
+            _cluster.GrainFactory);
+        var responseClient = new TestChatClient(
+            new ChatResponse(new ChatMessage(ChatRole.Assistant, "first answer")),
+            new ChatResponse(new ChatMessage(ChatRole.Assistant, "second answer")));
+        var conversationAgent = agentFactory.CreateConversationAgent(
+            responseClient,
+            new AgentFrameworkAgentOptions(agentId, modelId, "Answer clearly."));
+        var conversationIdForAgent = Guid.NewGuid();
+
+        var firstResponse = await conversationAgent.InvokeAsync(new AgentInvocationRequest(
+            tenantId,
+            agentScope.ExecutionId,
+            conversationIdForAgent,
+            "first question"));
+        var secondResponse = await conversationAgent.InvokeAsync(new AgentInvocationRequest(
+            tenantId,
+            agentScope.ExecutionId,
+            conversationIdForAgent,
+            "second question"));
+        Assert.Equal("first answer", firstResponse.Output);
+        Assert.Equal("second answer", secondResponse.Output);
+        Assert.Equal(AegisAgentRole.Conversation, firstResponse.Role);
+
+        var contextAssetId = Guid.NewGuid();
+        var contextRequest = new DataContextRequest(
+            new DataAccessScope(tenantId, agentScope.SubjectId),
+            [contextAssetId]);
+        var dataContextProvider = new TestDataContextProvider();
+        var contextualClient = new TestChatClient(
+            new ChatResponse(new ChatMessage(ChatRole.Assistant, "contextual answer")));
+        var contextualFactory = new AgentFrameworkAgentFactory(
+            new TestExecutionScopeAccessor(),
+            operationExecutor,
+            _auditStore,
+            _cluster.GrainFactory,
+            dataContextProvider);
+        var contextualAgent = contextualFactory.CreateConversationAgent(
+            contextualClient,
+            new AgentFrameworkAgentOptions(agentId, modelId, "Use authorised context."));
+        _ = await contextualAgent.InvokeAsync(new AgentInvocationRequest(
+            tenantId,
+            agentScope.ExecutionId,
+            Guid.NewGuid(),
+            "summarise the asset",
+            contextRequest));
+        Assert.NotNull(dataContextProvider.Request);
+        Assert.Equal(agentScope.TenantId, dataContextProvider.Request.Scope.TenantId);
+        Assert.Equal(agentScope.SubjectId, dataContextProvider.Request.Scope.SubjectId);
+        Assert.Equal([contextAssetId], dataContextProvider.Request.AssetIds);
+
+        var unavailableContextClient = new TestChatClient(
+            new ChatResponse(new ChatMessage(ChatRole.Assistant, "must not run")));
+        var unavailableContextAgent = agentFactory.CreateConversationAgent(
+            unavailableContextClient,
+            new AgentFrameworkAgentOptions(agentId, modelId, "Use authorised context."));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => unavailableContextAgent.InvokeAsync(
+            new AgentInvocationRequest(
+                tenantId,
+                agentScope.ExecutionId,
+                Guid.NewGuid(),
+                "request unavailable context",
+                contextRequest)).AsTask());
+        Assert.Equal(0, unavailableContextClient.RequestCount);
+
+        var storedConversation = _cluster.GrainFactory.GetGrain<IConversationGrain>(
+            RuntimeGrainKey.Create(tenantId, conversationIdForAgent));
+        var agentSession = await storedConversation.GetAgentSessionAsync(
+            tenantId,
+            agentScope.ExecutionId,
+            agentId);
+        Assert.NotNull(agentSession);
+        Assert.Equal(2, agentSession.Version);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => storedConversation.SaveAgentSessionAsync(
+            tenantId,
+            agentScope.ExecutionId,
+            agentId,
+            1,
+            "{\"stale\":true}",
+            DateTimeOffset.UtcNow));
+        Assert.Equal(2, (await storedConversation.GetAgentSessionAsync(
+            tenantId,
+            agentScope.ExecutionId,
+            agentId))?.Version);
+        const string recoveredSession = "{\"recovered\":true}";
+        var recoveryTime = DateTimeOffset.UtcNow;
+        _grainAuditStore.FailNextAgentSessionCompletion = true;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => storedConversation.SaveAgentSessionAsync(
+            tenantId,
+            agentScope.ExecutionId,
+            agentId,
+            2,
+            recoveredSession,
+            recoveryTime));
+        Assert.Equal(3, (await storedConversation.GetAgentSessionAsync(
+            tenantId,
+            agentScope.ExecutionId,
+            agentId))?.Version);
+        await storedConversation.SaveAgentSessionAsync(
+            tenantId,
+            agentScope.ExecutionId,
+            agentId,
+            2,
+            recoveredSession,
+            recoveryTime.AddSeconds(1));
+        var recoveredSessionEvents = await _auditStore.GetExecutionEventsAsync(
+            tenantId,
+            agentScope.ExecutionId);
+        Assert.Single(
+            recoveredSessionEvents,
+            auditEvent =>
+                auditEvent.Name == "AgentSessionPersistence" &&
+                auditEvent.Phase == AuditEventPhase.Completed &&
+                auditEvent.Attributes.TryGetValue("sessionVersion", out var version) &&
+                version == "3");
+        Assert.Equal(4, (await storedConversation.GetConversationAsync(
+            tenantId,
+            agentScope.ExecutionId)).Turns.Count);
+
+        var noScopeClient = new TestChatClient(
+            new ChatResponse(new ChatMessage(ChatRole.Assistant, "must not run")));
+        var noScopeFactory = new AgentFrameworkAgentFactory(
+            new MissingExecutionScopeAccessor(),
+            operationExecutor,
+            _auditStore,
+            _cluster.GrainFactory);
+        var noScopeAgent = noScopeFactory.CreatePlannerAgent(
+            noScopeClient,
+            new AgentFrameworkAgentOptions("no-scope-agent", modelId, "Do not run."));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => noScopeAgent.InvokeAsync(
+            new AgentInvocationRequest(
+                tenantId,
+                agentScope.ExecutionId,
+                Guid.NewGuid(),
+                "should be rejected")).AsTask());
+        Assert.Equal(0, noScopeClient.RequestCount);
+
+        var toolInvoked = false;
+        var deniedToolClient = new TestChatClient(
+            new ChatResponse(new ChatMessage(
+                ChatRole.Assistant,
+                [new FunctionCallContent("call-1", "unapproved-tool", new Dictionary<string, object?>())])),
+            new ChatResponse(new ChatMessage(ChatRole.Assistant, "tool call rejected")));
+        var toolAgent = agentFactory.CreateSmeAgent(
+            deniedToolClient,
+            new AgentFrameworkAgentOptions(toolAgentId, modelId, "Use only authorised tools."),
+            [
+                AIFunctionFactory.Create(
+                    () =>
+                    {
+                        toolInvoked = true;
+                        return "should not run";
+                    },
+                    name: "unapproved-tool")
+            ]);
+        _ = await toolAgent.InvokeAsync(
+            new AgentInvocationRequest(
+                tenantId,
+                agentScope.ExecutionId,
+                Guid.NewGuid(),
+                "run the tool"));
+        Assert.False(toolInvoked);
+
+        var agentEvents = await _auditStore.GetExecutionEventsAsync(tenantId, agentScope.ExecutionId);
+        var modelEventCount = agentEvents.Count(auditEvent =>
+            auditEvent.Name == "ModelExecution" &&
+            auditEvent.Phase is AuditEventPhase.Started or AuditEventPhase.Completed);
+        Assert.Equal(
+            2 * (responseClient.RequestCount + contextualClient.RequestCount + deniedToolClient.RequestCount),
+            modelEventCount);
+        Assert.Contains(agentEvents, auditEvent =>
+            auditEvent.Kind == AuditEventKind.Governance &&
+            auditEvent.Attributes.TryGetValue("action", out var action) &&
+            action == GovernanceActions.InvokeTool &&
+            auditEvent.Attributes.TryGetValue("resourceId", out var resource) &&
+            resource == "unapproved-tool" &&
+            auditEvent.Attributes.TryGetValue("allowed", out var allowed) &&
+            allowed == "False");
     }
 
     private static async Task<bool> TryUpdateAsync(IGoalGrain goal, RuntimeEntityUpdate update)
@@ -326,5 +571,82 @@ public sealed class OrleansRuntimeTests : IAsyncLifetime
             return ValueTask.FromResult<ExecutionScopeGrant?>(
                 identity == grant.Identity ? grant : null);
         }
+    }
+
+    private sealed class TestChatClient(params ChatResponse[] responses) : IChatClient
+    {
+        private readonly Queue<ChatResponse> _responses = new(responses);
+        public int RequestCount { get; private set; }
+
+        public Task<ChatResponse> GetResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            RequestCount++;
+            return Task.FromResult(_responses.Dequeue());
+        }
+
+        public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
+            IEnumerable<ChatMessage> messages,
+            ChatOptions? options = null,
+            [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            await Task.CompletedTask;
+            yield break;
+        }
+
+        public object? GetService(Type serviceType, object? serviceKey = null) => null;
+        public void Dispose()
+        {
+        }
+    }
+
+    private sealed class TestDataContextProvider : IDataContextProvider
+    {
+        public DataContextRequest? Request { get; private set; }
+
+        public ValueTask<DataContextDocument> CreateContextAsync(
+            DataContextRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Request = request;
+            return ValueTask.FromResult(new DataContextDocument(
+                [],
+                request.AssetIds.Count,
+                0,
+                [],
+                DateTimeOffset.UtcNow,
+                isComplete: false));
+        }
+    }
+
+    private sealed class FaultInjectingAuditEventStore(IAuditEventStore inner) : IAuditEventStore
+    {
+        public bool FailNextAgentSessionCompletion { get; set; }
+
+        public ValueTask<AuditEvent> AppendAsync(
+            AuditEvent auditEvent,
+            CancellationToken cancellationToken = default)
+        {
+            if (FailNextAgentSessionCompletion &&
+                auditEvent.Name == "AgentSessionPersistence" &&
+                auditEvent.Phase == AuditEventPhase.Completed)
+            {
+                FailNextAgentSessionCompletion = false;
+                throw new InvalidOperationException("Injected terminal audit failure.");
+            }
+
+            return inner.AppendAsync(auditEvent, cancellationToken);
+        }
+
+        public ValueTask<IReadOnlyList<AuditEvent>> GetExecutionEventsAsync(
+            Guid tenantId,
+            Guid executionId,
+            CancellationToken cancellationToken = default) =>
+            inner.GetExecutionEventsAsync(tenantId, executionId, cancellationToken);
     }
 }

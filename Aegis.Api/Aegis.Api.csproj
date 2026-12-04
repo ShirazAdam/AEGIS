@@ -18,6 +18,7 @@
     <ProjectReference Include="..\Aegis.Observability\Aegis.Observability.csproj" />
     <ProjectReference Include="..\Aegis.Orleans\Aegis.Orleans.csproj" />
     <ProjectReference Include="..\Aegis.Persistence\Aegis.Persistence.csproj" />
+    <ProjectReference Include="..\Aegis.Providers\Aegis.Providers.csproj" />
     <ProjectReference Include="..\Aegis.Security\Aegis.Security.csproj" />
   </ItemGroup>
 

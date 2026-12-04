@@ -81,6 +81,16 @@ public sealed record ConversationSnapshot(
     [property: Id(4)] IReadOnlyList<ConversationTurnReference> Turns);
 
 [GenerateSerializer]
+public sealed record RuntimeAgentSessionSnapshot(
+    [property: Id(0)] Guid TenantId,
+    [property: Id(1)] Guid ConversationId,
+    [property: Id(2)] Guid ExecutionId,
+    [property: Id(3)] string AgentId,
+    [property: Id(4)] long Version,
+    [property: Id(5)] string SerialisedState,
+    [property: Id(6)] DateTimeOffset OccurredAt);
+
+[GenerateSerializer]
 public sealed record DataAssetMetadata(
     [property: Id(0)] Guid TenantId,
     [property: Id(1)] Guid AssetId,
@@ -167,6 +177,19 @@ public interface IConversationGrain : IGrainWithStringKey
         ConversationTurnReference turn);
 
     Task<ConversationSnapshot> GetConversationAsync(Guid tenantId, Guid executionId);
+
+    Task<RuntimeAgentSessionSnapshot?> GetAgentSessionAsync(
+        Guid tenantId,
+        Guid executionId,
+        string agentId);
+
+    Task<RuntimeAgentSessionSnapshot> SaveAgentSessionAsync(
+        Guid tenantId,
+        Guid executionId,
+        string agentId,
+        long expectedVersion,
+        string serialisedState,
+        DateTimeOffset occurredAt);
 }
 
 public interface IPlannerGrain : IGrainWithStringKey

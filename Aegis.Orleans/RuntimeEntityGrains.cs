@@ -550,6 +550,23 @@ internal static class StableRuntimeId
         return FromHash(value);
     }
 
+    public static Guid AgentSessionOperation(Guid conversationId, string agentId, long version)
+    {
+        var value = System.Text.Encoding.UTF8.GetBytes($"{conversationId:N}/{agentId}/{version}/AgentSession");
+        return FromHash(value);
+    }
+
+    public static Guid AgentSessionEvent(
+        Guid conversationId,
+        string agentId,
+        long version,
+        AuditEventPhase phase)
+    {
+        var value = System.Text.Encoding.UTF8.GetBytes(
+            $"{conversationId:N}/{agentId}/{version}/AgentSession/{phase}");
+        return FromHash(value);
+    }
+
     public static Guid Create(
         Guid tenantId,
         Guid entityId,
