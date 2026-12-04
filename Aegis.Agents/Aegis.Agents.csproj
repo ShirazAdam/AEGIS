@@ -5,6 +5,7 @@
     <ProjectReference Include="..\Aegis.Abstractions\Aegis.Abstractions.csproj" />
     <ProjectReference Include="..\Aegis.ExecutionGraph\Aegis.ExecutionGraph.csproj" />
     <ProjectReference Include="..\Aegis.Governance\Aegis.Governance.csproj" />
+    <ProjectReference Include="..\Aegis.DataContext\Aegis.DataContext.csproj" />
     <ProjectReference Include="..\Aegis.Models\Aegis.Models.csproj" />
   </ItemGroup>
 

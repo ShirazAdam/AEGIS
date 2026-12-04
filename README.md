@@ -6,12 +6,12 @@ Agent Execution Graph Interconnected System Aegis is an Agent Operating System b
 The solution targets .NET 11 (`net11.0`) and keeps application hosts at the outer edge. `Aegis.Api` composes the application and infrastructure projects; `Aegis.Web` depends only on the core and shared abstractions. Production libraries do not reference either host, and the project-reference graph is checked for cycles by `Aegis.ArchitectureTests`.
 
 - **Core:** `Aegis.Abstractions`, `Aegis.Core`, `Aegis.Models`
-- **Application:** `Aegis.ExecutionGraph`, `Aegis.Governance`, `Aegis.Agents`, `Aegis.Orchestration`
-- **Adapters and infrastructure:** `Aegis.DataContext`, `Aegis.DataDiscovery`, `Aegis.Providers`, `Aegis.Tools`, `Aegis.Mcp`, `Aegis.Orleans`, `Aegis.Audit`, `Aegis.Observability`, `Aegis.Persistence`, `Aegis.Security`
+- **Application:** `Aegis.DataContext`, `Aegis.ExecutionGraph`, `Aegis.Governance`, `Aegis.Agents`, `Aegis.Orchestration`
+- **Adapters and infrastructure:** `Aegis.DataDiscovery`, `Aegis.Providers`, `Aegis.Tools`, `Aegis.Mcp`, `Aegis.Orleans`, `Aegis.Audit`, `Aegis.Observability`, `Aegis.Persistence`, `Aegis.Security`
 - **Hosts:** `Aegis.Api`, `Aegis.Web`
 - **Tests:** `Aegis.UnitTests`, `Aegis.IntegrationTests`, `Aegis.ArchitectureTests`
 
-The project boundaries outside the execution graph remain scaffolding. Orleans, Agent Framework and MCP packages or integrations should be introduced with the features that need them.
+Beyond the execution graph and Data Context Plane contracts, the project boundaries remain scaffolding. Orleans, Agent Framework and MCP packages or integrations should be introduced with the features that need them.
 
 ## Execution graph
 
@@ -36,6 +36,16 @@ Every node and relationship carries a non-empty tenant GUID. Node and relationsh
 Each successful node or relationship append writes an immutable payload to `ExecutionGraphAuditEvents` and a matching `ExecutionGraphOutbox` row within the same SQL transaction. Triggers reject updates and deletes to graph rows and audit events. The outbox records pending graph changes atomically, but no publisher, consumer, retry worker, or delivery guarantee is implemented; rows accumulate until that work exists. Audit payloads do not yet include authenticated actor or correlation identifiers. Tenant filtering is enforced in this provider's contract and SQL, not by SQL Server row-level security; authentication and authorisation of the caller-supplied tenant ID remain host responsibilities. Direct SQL inserts can bypass relationship type, dependency-closure, audit and outbox validation, so graph writes must go through this provider and database access must be restricted accordingly.
 
 `GraphTraversalEngine.FindPathAsync` uses breadth-first search over directed outgoing relationships to return a shortest simple path, bounded by `maxDepth` (32 by default). A path preserves source-to-target edge order; absent endpoints or no matching path return `null`. `TraceDecisionAsync` captures direct supporting and contradicting inputs, governed policies and validations, then follows outgoing `DerivedFrom`, `RetrievedFrom` and `GeneratedBy` provenance edges up to its configured depth. The trace is an immutable best-effort read assembled from separate graph queries, not a transactionally consistent snapshot.
+
+## Data Context Plane
+
+`Aegis.DataContext` defines storage- and provider-neutral contracts for `IDataConnector`, `IDataCatalog`, `IDataDiscoveryService`, `IDataContextProvider`, `IDataAsset`, `IDataField` and `IDataLineage`. The source-kind vocabulary includes SQL Server, PostgreSQL, Oracle, MySQL, Microsoft Graph, SharePoint, GitHub, Azure, AWS, Google Cloud, Jira, Confluence and ServiceNow; these are extension points, not implemented connectors.
+
+Discovery requests carry a tenant and subject scope. `IDataAccessAuthoriser` must return a decision matching that exact scope and operation; discovery only calls connectors for explicitly allowed sources. Connector and source identifiers are non-secret aliases, never endpoints or credentials. Connector results are checked for tenant/source consistency before catalogue writes. Per-source `Complete`, `Partial`, `Failed`, `Unsupported` and `NotAuthorised` outcomes make incomplete discovery visible, with safe issue codes instead of connector exception text. Every asset, field and lineage edge carries metadata provenance (source, discovery method, observation time and confidence). Ownership, semantic descriptions, business meanings, classifications and field metadata are retained as metadata, not source row values.
+
+`MetadataDataContextProvider` requires an authorisation decision for requested asset IDs. It includes only explicitly allowed assets and fields up to the granted classification ceiling; `Unknown` classifications are always excluded. Context results are structured metadata, omit raw data values, and report omissions or incomplete discovery. Lineage is included only when its referenced assets and fields are visible in the same context; withheld lineage marks the result incomplete without exposing hidden endpoints. Metadata descriptions are untrusted source text: consumers must keep them separate from system instructions and encode them for their output format. Classification is advisory metadata, not proof that source content has been correctly labelled.
+
+The host must implement `IDataAccessAuthoriser` against trusted identity and policy data; a caller must never supply its own authorisation decision. The catalogue contract is tenant-scoped, but it does not itself authenticate users, and metadata endpoints must not expose it directly. `InMemoryDataCatalog` is process-local and volatile. No durable metadata store, connector, source credential flow, source-content retrieval, row-level filtering, or agent runtime wiring is implemented. `Aegis.Agents` can depend on the context contract; agent implementations should consume contextualised metadata where appropriate, with source data access separately authorised by a future connector and policy implementation.
 
 ### SQL Server operations
 
