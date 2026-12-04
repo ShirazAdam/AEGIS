@@ -1,0 +1,478 @@
+using Aegis.Agents;
+using Aegis.Audit;
+using Aegis.DataContext;
+using Aegis.ExecutionGraph;
+using Aegis.Governance;
+using Aegis.Providers;
+
+namespace Aegis.UnitTests;
+
+public sealed class ProviderFrameworkTests
+{
+    [Fact]
+    public async Task ProviderBackedAgentRequiresGovernanceAndRecordsUsageAndCost()
+    {
+        var fixture = await CreateFixture();
+        var operationId = Guid.NewGuid();
+        var providerAgent = fixture.AgentFactory.Create(new ProviderBackedAgentOptions(
+            "report-agent",
+            AegisAgentRole.Conversation,
+            "test-provider",
+            "test-model",
+            "Answer the request using the assigned agent role."));
+
+        var result = await providerAgent.InvokeAsync(new AgentInvocationRequest(
+            fixture.Scope.TenantId,
+            fixture.Scope.ExecutionId,
+            Guid.NewGuid(),
+            "private prompt",
+            operationId: operationId));
+
+        Assert.Equal("provider answer", result.Output);
+        Assert.Equal(1, fixture.Provider.RequestCount);
+        var events = await fixture.AuditStore.GetExecutionEventsAsync(
+            fixture.Scope.TenantId,
+            fixture.Scope.ExecutionId);
+        var providerEvents = events
+            .Where(auditEvent => auditEvent.Kind == AuditEventKind.Provider)
+            .ToArray();
+        Assert.Collection(
+            providerEvents,
+            started =>
+            {
+                Assert.Equal(AuditEventPhase.Started, started.Phase);
+                Assert.Equal("Started", started.Attributes["outcome"]);
+                Assert.True(AuditEventIntegrity.IsHash(started.Attributes["inputHash"]));
+            },
+            completed =>
+            {
+                Assert.Equal(AuditEventPhase.Completed, completed.Phase);
+                Assert.Equal("Reported", completed.Attributes["costKnowledge"]);
+                Assert.Equal("0.0042", completed.Attributes["costAmount"]);
+                Assert.Equal("USD", completed.Attributes["costCurrency"]);
+                Assert.Equal("125", completed.Attributes["inputTokens"]);
+                Assert.Equal("private prompt", fixture.Provider.LastRequest?.Input);
+                Assert.Equal(
+                    "Answer the request using the assigned agent role.",
+                    fixture.Provider.LastRequest?.Instructions);
+                Assert.DoesNotContain("private prompt", string.Join("|", completed.Attributes.Values));
+            });
+    }
+
+    [Fact]
+    public async Task MissingModelAuthorisationPreventsProviderInvocation()
+    {
+        var fixture = await CreateFixture(allowModel: false);
+        var providerAgent = fixture.AgentFactory.Create(new ProviderBackedAgentOptions(
+            "report-agent",
+            AegisAgentRole.Conversation,
+            "test-provider",
+            "test-model",
+            "Answer the request using the assigned agent role."));
+
+        await Assert.ThrowsAsync<AuthorisationDeniedException>(() => providerAgent.InvokeAsync(
+            new AgentInvocationRequest(
+                fixture.Scope.TenantId,
+                fixture.Scope.ExecutionId,
+                Guid.NewGuid(),
+                "do not send")).AsTask());
+
+        Assert.Equal(0, fixture.Provider.RequestCount);
+        Assert.Contains(
+            await fixture.AuditStore.GetExecutionEventsAsync(fixture.Scope.TenantId, fixture.Scope.ExecutionId),
+            auditEvent =>
+                auditEvent.Kind == AuditEventKind.Governance &&
+                auditEvent.Attributes.TryGetValue("allowed", out var allowed) &&
+                allowed == "False");
+    }
+
+    [Fact]
+    public async Task DuplicateAndUncertainOperationsAreNotDispatchedAgain()
+    {
+        var fixture = await CreateFixture();
+        fixture.Provider.ThrowOnExecution = true;
+        var providerAgent = fixture.AgentFactory.Create(new ProviderBackedAgentOptions(
+            "report-agent",
+            AegisAgentRole.Conversation,
+            "test-provider",
+            "test-model",
+            "Answer the request using the assigned agent role."));
+        var invocation = new AgentInvocationRequest(
+            fixture.Scope.TenantId,
+            fixture.Scope.ExecutionId,
+            Guid.NewGuid(),
+            "possibly submitted",
+            operationId: Guid.NewGuid());
+
+        var uncertain = await Assert.ThrowsAsync<ProviderExecutionException>(
+            () => providerAgent.InvokeAsync(invocation).AsTask());
+        Assert.Equal(ProviderExecutionOutcome.Uncertain, uncertain.Outcome);
+        Assert.Equal("ProviderOutcomeUnknown", uncertain.ErrorCode);
+        Assert.Equal(1, fixture.Provider.RequestCount);
+
+        var duplicate = await Assert.ThrowsAsync<ProviderExecutionException>(
+            () => providerAgent.InvokeAsync(invocation).AsTask());
+        Assert.Equal(ProviderExecutionOutcome.Rejected, duplicate.Outcome);
+        Assert.Equal("DuplicateOperation", duplicate.ErrorCode);
+        Assert.Equal(1, fixture.Provider.RequestCount);
+    }
+
+    [Fact]
+    public async Task TenantMismatchAndUnavailableContextProviderFailBeforeDispatch()
+    {
+        var fixture = await CreateFixture();
+        var providerAgent = fixture.AgentFactory.Create(new ProviderBackedAgentOptions(
+            "report-agent",
+            AegisAgentRole.Conversation,
+            "test-provider",
+            "test-model",
+            "Answer the request using the assigned agent role."));
+        var contextRequest = new DataContextRequest(
+            new DataAccessScope(fixture.Scope.TenantId, fixture.Scope.SubjectId),
+            [Guid.NewGuid()]);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => providerAgent.InvokeAsync(
+            new AgentInvocationRequest(
+                Guid.NewGuid(),
+                fixture.Scope.ExecutionId,
+                Guid.NewGuid(),
+                "tenant mismatch")).AsTask());
+        await Assert.ThrowsAsync<InvalidOperationException>(() => providerAgent.InvokeAsync(
+            new AgentInvocationRequest(
+                fixture.Scope.TenantId,
+                fixture.Scope.ExecutionId,
+                Guid.NewGuid(),
+                "context provider unavailable",
+                contextRequest)).AsTask());
+        Assert.Equal(0, fixture.Provider.RequestCount);
+    }
+
+    [Fact]
+    public async Task ContextMetadataIsObtainedUnderTheTrustedSubjectScope()
+    {
+        var contextProvider = new TestDataContextProvider();
+        var fixture = await CreateFixture(dataContextProvider: contextProvider);
+        var providerAgent = fixture.AgentFactory.Create(new ProviderBackedAgentOptions(
+            "report-agent",
+            AegisAgentRole.Conversation,
+            "test-provider",
+            "test-model",
+            "Answer the request using the assigned agent role."));
+        var contextRequest = new DataContextRequest(
+            new DataAccessScope(fixture.Scope.TenantId, fixture.Scope.SubjectId),
+            [Guid.NewGuid()]);
+
+        _ = await providerAgent.InvokeAsync(new AgentInvocationRequest(
+            fixture.Scope.TenantId,
+            fixture.Scope.ExecutionId,
+            Guid.NewGuid(),
+            "use contextual metadata",
+            contextRequest));
+
+        Assert.NotNull(contextProvider.LastRequest);
+        Assert.Equal(fixture.Scope.TenantId, contextProvider.LastRequest.Scope.TenantId);
+        Assert.Equal(fixture.Scope.SubjectId, contextProvider.LastRequest.Scope.SubjectId);
+        Assert.NotNull(fixture.Provider.LastRequest?.Context);
+    }
+
+    [Fact]
+    public async Task MissingProviderStartAuditFailsClosed()
+    {
+        var innerAudit = new InMemoryAuditEventStore();
+        var failingAudit = new FailProviderStartAuditStore(innerAudit);
+        var fixture = await CreateFixture(auditStore: failingAudit);
+        var providerAgent = fixture.AgentFactory.Create(new ProviderBackedAgentOptions(
+            "report-agent",
+            AegisAgentRole.Conversation,
+            "test-provider",
+            "test-model",
+            "Answer the request using the assigned agent role."));
+
+        await Assert.ThrowsAsync<IOException>(() => providerAgent.InvokeAsync(new AgentInvocationRequest(
+            fixture.Scope.TenantId,
+            fixture.Scope.ExecutionId,
+            Guid.NewGuid(),
+            "must not be dispatched")).AsTask());
+
+        Assert.Equal(0, fixture.Provider.RequestCount);
+        Assert.DoesNotContain(
+            await innerAudit.GetExecutionEventsAsync(fixture.Scope.TenantId, fixture.Scope.ExecutionId),
+            auditEvent => auditEvent.Kind == AuditEventKind.Provider);
+    }
+
+    [Fact]
+    public async Task TerminalAuditFailureProducesUncertainOutcomeAndPreventsDuplicateDispatch()
+    {
+        var innerAudit = new InMemoryAuditEventStore();
+        var failingAudit = new FailProviderCompletionAuditStore(innerAudit);
+        var fixture = await CreateFixture(auditStore: failingAudit);
+        var providerAgent = fixture.AgentFactory.Create(new ProviderBackedAgentOptions(
+            "report-agent",
+            AegisAgentRole.Conversation,
+            "test-provider",
+            "test-model",
+            "Answer the request using the assigned agent role."));
+        var invocation = new AgentInvocationRequest(
+            fixture.Scope.TenantId,
+            fixture.Scope.ExecutionId,
+            Guid.NewGuid(),
+            "provider may have completed",
+            operationId: Guid.NewGuid());
+
+        var failure = await Assert.ThrowsAsync<ProviderExecutionException>(
+            () => providerAgent.InvokeAsync(invocation).AsTask());
+        Assert.Equal(ProviderExecutionOutcome.Uncertain, failure.Outcome);
+        Assert.Equal(1, fixture.Provider.RequestCount);
+        var duplicate = await Assert.ThrowsAsync<ProviderExecutionException>(
+            () => providerAgent.InvokeAsync(invocation).AsTask());
+        Assert.Equal("DuplicateOperation", duplicate.ErrorCode);
+        Assert.Equal(1, fixture.Provider.RequestCount);
+
+        var providerEvents = (await innerAudit.GetExecutionEventsAsync(
+                fixture.Scope.TenantId,
+                fixture.Scope.ExecutionId))
+            .Where(auditEvent => auditEvent.Kind == AuditEventKind.Provider)
+            .ToArray();
+        Assert.Contains(providerEvents, auditEvent =>
+            auditEvent.Phase == AuditEventPhase.Failed &&
+            auditEvent.Attributes.TryGetValue("outcome", out var outcome) &&
+            outcome == "Uncertain");
+    }
+
+    [Fact]
+    public void RegistryAdvertisesCapabilitiesAndRejectsDuplicateProviderIds()
+    {
+        var provider = new TestExecutionProvider();
+        var registry = new ProviderRegistry([provider]);
+
+        var advertised = Assert.Single(registry.Discover());
+
+        Assert.Equal(provider.Capabilities.ProviderId, advertised.ProviderId);
+        Assert.Contains("test-model", advertised.ModelIds);
+        Assert.True(advertised.SupportsIdempotency);
+        Assert.True(registry.TryGetCapabilities("test-provider", out _));
+        Assert.Throws<InvalidOperationException>(() => registry.Register(new TestExecutionProvider()));
+        Assert.Throws<ArgumentException>(() => new ProviderCost(ProviderCostKnowledge.Reported, 0.1m, "usd"));
+        Assert.Equal(ProviderCostKnowledge.Unknown, ProviderCost.Unknown.Knowledge);
+    }
+
+    private static async Task<Fixture> CreateFixture(
+        bool allowModel = true,
+        IAuditEventStore? auditStore = null,
+        IDataContextProvider? dataContextProvider = null)
+    {
+        var tenantId = Guid.NewGuid();
+        var providerId = "test-provider";
+        var modelId = "test-model";
+        var agentId = "report-agent";
+        var modelResourceId = $"{providerId}/{modelId}";
+        var identity = new ExecutionIdentity(
+            tenantId,
+            "provider-test-subject",
+            GovernanceActorKind.Human,
+            "provider-framework-test");
+        var permissions = new List<GovernancePermission>
+        {
+            new(GovernanceActions.InvokeAgent, GovernanceResourceKind.Agent, agentId)
+        };
+        var boundaries = new List<GovernanceResourceBoundary>
+        {
+            new(GovernanceResourceKind.Agent, agentId)
+        };
+        if (allowModel)
+        {
+            permissions.Add(new GovernancePermission(
+                GovernanceActions.SelectModel,
+                GovernanceResourceKind.Model,
+                modelResourceId));
+            boundaries.Add(new GovernanceResourceBoundary(
+                GovernanceResourceKind.Model,
+                modelResourceId));
+        }
+
+        var grant = new ExecutionScopeGrant(identity, permissions: permissions, resourceBoundaries: boundaries);
+        var scope = await new ScopeManager(
+            new FixedIdentityAccessor(identity),
+            new FixedGrantResolver(grant)).ResolveAsync(tenantId, identity.SubjectId);
+        var eventStore = auditStore ?? new InMemoryAuditEventStore();
+        var authorisationService = new AuthorisationService(
+            new StaticPolicyEngine(
+                [],
+                [],
+                [
+                    new GovernancePolicy(
+                        "provider-test-policy",
+                        [
+                            new GovernancePolicyRule(
+                                "allow-provider-agent",
+                                new GovernancePermission(
+                                    GovernanceActions.InvokeAgent,
+                                    GovernanceResourceKind.Agent,
+                                    agentId),
+                                PolicyEffect.Allow,
+                                "ProviderAgentAllowed"),
+                            new GovernancePolicyRule(
+                                "allow-provider-model",
+                                new GovernancePermission(
+                                    GovernanceActions.SelectModel,
+                                    GovernanceResourceKind.Model,
+                                    modelResourceId),
+                                PolicyEffect.Allow,
+                                "ProviderModelAllowed")
+                        ])
+                ]),
+            new ExecutionGraphAuthorisationAuditSink(new InMemoryExecutionGraph(), eventStore));
+        var operationExecutor = new GovernedOperationExecutor(authorisationService, eventStore);
+        var provider = new TestExecutionProvider();
+        var registry = new ProviderRegistry([provider]);
+        var executionService = new ProviderExecutionService(
+            registry,
+            new FixedExecutionScopeAccessor(scope),
+            operationExecutor,
+            eventStore,
+            dataContextProvider);
+
+        return new Fixture(
+            scope,
+            eventStore,
+            provider,
+            new ProviderBackedAgentFactory(executionService));
+    }
+
+    private sealed record Fixture(
+        ExecutionScope Scope,
+        IAuditEventStore AuditStore,
+        TestExecutionProvider Provider,
+        ProviderBackedAgentFactory AgentFactory);
+
+    private sealed class TestExecutionProvider : IExecutionProvider
+    {
+        public string ProviderId => "test-provider";
+        public ProviderCapabilities Capabilities { get; } = new(
+            "test-provider",
+            ["test-model"],
+            supportsIdempotency: true,
+            reportsUsage: true,
+            ProviderCostReporting.Reported);
+        public int RequestCount { get; private set; }
+        public ProviderExecutionRequest? LastRequest { get; private set; }
+        public bool ThrowOnExecution { get; set; }
+
+        public ValueTask<ProviderExecutionResponse> ExecuteAsync(
+            ProviderExecutionRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            RequestCount++;
+            LastRequest = request;
+            if (ThrowOnExecution)
+            {
+                return ValueTask.FromException<ProviderExecutionResponse>(
+                    new IOException("Provider connection ended without a final response."));
+            }
+
+            return ValueTask.FromResult(new ProviderExecutionResponse(
+                request.OperationId,
+                ProviderId,
+                ProviderExecutionOutcome.Completed,
+                new ProviderCost(ProviderCostKnowledge.Reported, 0.0042m, "USD"),
+                output: "provider answer",
+                usage: new ProviderUsage(125, 24),
+                providerRequestId: "test-request-1"));
+        }
+    }
+
+    private sealed class FixedExecutionScopeAccessor(ExecutionScope scope) : ICurrentExecutionScopeAccessor
+    {
+        public ValueTask<ExecutionScope?> GetCurrentScopeAsync(
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return ValueTask.FromResult<ExecutionScope?>(scope);
+        }
+    }
+
+    private sealed class FixedIdentityAccessor(ExecutionIdentity identity) : ITrustedExecutionIdentityAccessor
+    {
+        public ValueTask<ExecutionIdentity?> GetCurrentIdentityAsync(
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return ValueTask.FromResult<ExecutionIdentity?>(identity);
+        }
+    }
+
+    private sealed class FixedGrantResolver(ExecutionScopeGrant grant) : IExecutionScopeGrantResolver
+    {
+        public ValueTask<ExecutionScopeGrant?> ResolveAsync(
+            ExecutionIdentity identity,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return ValueTask.FromResult<ExecutionScopeGrant?>(
+                identity == grant.Identity ? grant : null);
+        }
+    }
+
+    private sealed class FailProviderStartAuditStore(IAuditEventStore inner) : IAuditEventStore
+    {
+        public ValueTask<AuditEvent> AppendAsync(
+            AuditEvent auditEvent,
+            CancellationToken cancellationToken = default) =>
+            auditEvent.Kind == AuditEventKind.Provider && auditEvent.Phase == AuditEventPhase.Started
+                ? ValueTask.FromException<AuditEvent>(new IOException("Provider audit is unavailable."))
+                : inner.AppendAsync(auditEvent, cancellationToken);
+
+        public ValueTask<IReadOnlyList<AuditEvent>> GetExecutionEventsAsync(
+            Guid tenantId,
+            Guid executionId,
+            CancellationToken cancellationToken = default) =>
+            inner.GetExecutionEventsAsync(tenantId, executionId, cancellationToken);
+    }
+
+    private sealed class FailProviderCompletionAuditStore(IAuditEventStore inner) : IAuditEventStore
+    {
+        private bool _failed;
+
+        public ValueTask<AuditEvent> AppendAsync(
+            AuditEvent auditEvent,
+            CancellationToken cancellationToken = default)
+        {
+            if (!_failed &&
+                auditEvent.Kind == AuditEventKind.Provider &&
+                auditEvent.Phase == AuditEventPhase.Completed)
+            {
+                _failed = true;
+                return ValueTask.FromException<AuditEvent>(new IOException("Provider completion audit failed."));
+            }
+
+            return inner.AppendAsync(auditEvent, cancellationToken);
+        }
+
+        public ValueTask<IReadOnlyList<AuditEvent>> GetExecutionEventsAsync(
+            Guid tenantId,
+            Guid executionId,
+            CancellationToken cancellationToken = default) =>
+            inner.GetExecutionEventsAsync(tenantId, executionId, cancellationToken);
+    }
+
+    private sealed class TestDataContextProvider : IDataContextProvider
+    {
+        public DataContextRequest? LastRequest { get; private set; }
+
+        public ValueTask<DataContextDocument> CreateContextAsync(
+            DataContextRequest request,
+            CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            LastRequest = request;
+            return ValueTask.FromResult(new DataContextDocument(
+                [],
+                request.AssetIds.Count,
+                0,
+                [],
+                DateTimeOffset.UtcNow,
+                isComplete: false));
+        }
+    }
+}

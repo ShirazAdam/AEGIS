@@ -17,7 +17,8 @@ public enum AuditEventKind
     Validation,
     Decision,
     DataAccess,
-    Mcp
+    Mcp,
+    Provider
 }
 
 public enum AuditEventPhase
@@ -485,6 +486,127 @@ public sealed record ModelEvent
                 ("responseHash", ResponseHash),
                 ("inputTokens", InputTokens?.ToString(System.Globalization.CultureInfo.InvariantCulture)),
                 ("outputTokens", OutputTokens?.ToString(System.Globalization.CultureInfo.InvariantCulture))));
+}
+
+public sealed record ProviderExecutionEvent
+{
+    public string ProviderId { get; }
+    public string ModelId { get; }
+    public string AgentId { get; }
+    public string AgentRole { get; }
+    public Guid OperationId { get; }
+    public AuditEventPhase Phase { get; }
+    public string Outcome { get; }
+    public string? ProviderRequestId { get; }
+    public string InputHash { get; }
+    public string? OutputHash { get; }
+    public string? ErrorCode { get; }
+    public long? InputTokens { get; }
+    public long? OutputTokens { get; }
+    public string CostKnowledge { get; }
+    public decimal? CostAmount { get; }
+    public string? CostCurrency { get; }
+
+    public ProviderExecutionEvent(
+        string providerId,
+        string modelId,
+        string agentId,
+        string agentRole,
+        Guid operationId,
+        AuditEventPhase phase,
+        string outcome,
+        string inputHash,
+        string? providerRequestId = null,
+        string? outputHash = null,
+        string? errorCode = null,
+        long? inputTokens = null,
+        long? outputTokens = null,
+        string costKnowledge = "Unknown",
+        decimal? costAmount = null,
+        string? costCurrency = null)
+    {
+        ProviderId = AuditEventValidation.Required(providerId, nameof(providerId), 64);
+        ModelId = AuditEventValidation.Required(modelId, nameof(modelId), 191);
+        AgentId = AuditEventValidation.Required(agentId, nameof(agentId), 256);
+        AgentRole = AuditEventValidation.Required(agentRole, nameof(agentRole), 32);
+        OperationId = AuditEventValidation.Required(operationId, nameof(operationId));
+        Phase = AuditEventValidation.OperationPhase(phase);
+        Outcome = AuditEventValidation.Required(outcome, nameof(outcome), 32);
+        if (providerRequestId is { Length: > 256 } || providerRequestId?.Any(char.IsControl) == true)
+        {
+            throw new ArgumentException("Provider request identifiers must be bounded and contain no control characters.", nameof(providerRequestId));
+        }
+
+        ProviderRequestId = providerRequestId;
+        InputHash = AuditEventValidation.OptionalHash(inputHash, nameof(inputHash))
+            ?? throw new ArgumentException("An input hash is required.", nameof(inputHash));
+        OutputHash = AuditEventValidation.OptionalHash(outputHash, nameof(outputHash));
+        ErrorCode = errorCode is null ? null : AuditEventValidation.Code(errorCode, nameof(errorCode));
+        if (inputTokens < 0 || outputTokens < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(inputTokens), "Token counts must not be negative.");
+        }
+
+        if (costKnowledge is not ("Unknown" or "Estimated" or "Reported"))
+        {
+            throw new ArgumentOutOfRangeException(nameof(costKnowledge));
+        }
+
+        if (costKnowledge == "Unknown")
+        {
+            if (costAmount is not null || costCurrency is not null)
+            {
+                throw new ArgumentException("Unknown costs cannot include an amount or currency.");
+            }
+        }
+        else if (costAmount is null or < 0 ||
+                 costCurrency is null ||
+                 costCurrency.Length != 3 ||
+                 costCurrency.Any(character => character is < 'A' or > 'Z'))
+        {
+            throw new ArgumentException("Known costs require a non-negative amount and uppercase currency code.");
+        }
+
+        InputTokens = inputTokens;
+        OutputTokens = outputTokens;
+        CostKnowledge = costKnowledge;
+        CostAmount = costAmount;
+        CostCurrency = costCurrency;
+    }
+
+    public AuditEvent ToAuditEvent(
+        Guid tenantId,
+        Guid executionId,
+        string actorId,
+        DateTimeOffset? occurredAt = null) =>
+        AuditEvent.CreateUnpersisted(
+            Guid.NewGuid(),
+            tenantId,
+            executionId,
+            AuditEventKind.Provider,
+            "ProviderExecution",
+            actorId,
+            OperationId,
+            Phase,
+            occurredAt ?? DateTimeOffset.UtcNow,
+            Optional(
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["providerId"] = ProviderId,
+                    ["modelId"] = ModelId,
+                    ["agentId"] = AgentId,
+                    ["agentRole"] = AgentRole,
+                    ["outcome"] = Outcome,
+                    ["inputHash"] = InputHash,
+                    ["costKnowledge"] = CostKnowledge
+                },
+                ("providerRequestId", ProviderRequestId),
+                ("outputHash", OutputHash),
+                ("errorCode", ErrorCode),
+                ("inputTokens", InputTokens?.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                ("outputTokens", OutputTokens?.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                ("costAmount", CostAmount?.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                ("costCurrency", CostCurrency)));
 }
 
 public sealed record ValidationEvent

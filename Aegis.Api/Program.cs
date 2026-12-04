@@ -11,6 +11,7 @@ using Orleans.Hosting;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddAegisAgentFramework();
+builder.Services.AddAegisProviderFramework();
 var connectionString = builder.Configuration.GetConnectionString("ExecutionGraph");
 
 if (args.Contains("--migrate-execution-graph", StringComparer.OrdinalIgnoreCase))

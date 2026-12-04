@@ -7,6 +7,7 @@
     <EmbeddedResource Include="Migrations\004_OrleansGrainStorage.sql" LogicalName="Aegis.Persistence.Migrations.004_OrleansGrainStorage.sql" />
     <EmbeddedResource Include="Migrations\005_OrleansClustering.sql" LogicalName="Aegis.Persistence.Migrations.005_OrleansClustering.sql" />
     <EmbeddedResource Include="Migrations\006_OrleansReminders.sql" LogicalName="Aegis.Persistence.Migrations.006_OrleansReminders.sql" />
+    <EmbeddedResource Include="Migrations\007_ProviderAuditEvents.sql" LogicalName="Aegis.Persistence.Migrations.007_ProviderAuditEvents.sql" />
   </ItemGroup>
 
   <ItemGroup>

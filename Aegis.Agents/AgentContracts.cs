@@ -16,6 +16,7 @@ public sealed record AgentInvocationRequest
     public Guid TenantId { get; }
     public Guid ExecutionId { get; }
     public Guid ConversationId { get; }
+    public Guid OperationId { get; }
     public string Input { get; }
     public DataContextRequest? ContextRequest { get; }
 
@@ -24,11 +25,13 @@ public sealed record AgentInvocationRequest
         Guid executionId,
         Guid conversationId,
         string input,
-        DataContextRequest? contextRequest = null)
+        DataContextRequest? contextRequest = null,
+        Guid? operationId = null)
     {
-        if (tenantId == Guid.Empty || executionId == Guid.Empty || conversationId == Guid.Empty)
+        if (tenantId == Guid.Empty || executionId == Guid.Empty || conversationId == Guid.Empty ||
+            operationId == Guid.Empty)
         {
-            throw new ArgumentException("Agent invocations require tenant, execution and conversation identifiers.");
+            throw new ArgumentException("Agent invocations require tenant, execution, conversation and operation identifiers.");
         }
 
         if (string.IsNullOrWhiteSpace(input) || input.Length > 32_768)
@@ -39,6 +42,7 @@ public sealed record AgentInvocationRequest
         TenantId = tenantId;
         ExecutionId = executionId;
         ConversationId = conversationId;
+        OperationId = operationId ?? Guid.NewGuid();
         Input = input;
         ContextRequest = contextRequest;
     }
