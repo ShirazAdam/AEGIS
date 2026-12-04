@@ -6,6 +6,7 @@ public sealed class GovernanceDataAuthorisation : IDataAuthorisation
 {
     private readonly ICurrentExecutionScopeAccessor _executionScopeAccessor;
     private readonly IAuthorisationService _authorisationService;
+    private readonly CapabilityGuard _capabilityGuard;
 
     public GovernanceDataAuthorisation(
         ICurrentExecutionScopeAccessor executionScopeAccessor,
@@ -13,6 +14,7 @@ public sealed class GovernanceDataAuthorisation : IDataAuthorisation
     {
         _executionScopeAccessor = executionScopeAccessor ?? throw new ArgumentNullException(nameof(executionScopeAccessor));
         _authorisationService = authorisationService ?? throw new ArgumentNullException(nameof(authorisationService));
+        _capabilityGuard = new CapabilityGuard(authorisationService);
     }
 
     public ValueTask<AuthorisationDecision> AuthoriseResourceAsync(
@@ -47,8 +49,9 @@ public sealed class GovernanceDataAuthorisation : IDataAuthorisation
         {
             foreach (var source in request.Sources)
             {
-                var decision = await AuthoriseResourceAsync(
+                var decision = await _capabilityGuard.AuthoriseAsync(
                     scope,
+                    Capability.DiscoverDataSources,
                     new GovernanceResource(
                         scope.TenantId,
                         GovernanceResourceKind.DataSource,
@@ -58,7 +61,6 @@ public sealed class GovernanceDataAuthorisation : IDataAuthorisation
                             ["connectorId"] = source.ConnectorId,
                             ["sourceKind"] = source.Kind.ToString()
                         }),
-                    GovernanceActions.DiscoverData,
                     cancellationToken: cancellationToken);
                 if (decision.IsAllowed)
                 {
@@ -71,13 +73,13 @@ public sealed class GovernanceDataAuthorisation : IDataAuthorisation
         {
             foreach (var assetId in request.AssetIds)
             {
-                var decision = await AuthoriseResourceAsync(
+                var decision = await _capabilityGuard.AuthoriseAsync(
                     scope,
+                    Capability.GenerateDataContext,
                     new GovernanceResource(
                         scope.TenantId,
                         GovernanceResourceKind.DataAsset,
                         assetId.ToString("D")),
-                    GovernanceActions.GenerateDataContext,
                     cancellationToken: cancellationToken);
                 if (decision.IsAllowed)
                 {
@@ -93,13 +95,13 @@ public sealed class GovernanceDataAuthorisation : IDataAuthorisation
                     continue;
                 }
 
-                var decision = await AuthoriseResourceAsync(
+                var decision = await _capabilityGuard.AuthoriseAsync(
                     scope,
+                    Capability.ReadDataField,
                     new GovernanceResource(
                         scope.TenantId,
                         GovernanceResourceKind.DataField,
                         $"{field.AssetId:D}/{field.FieldId:D}"),
-                    GovernanceActions.ReadDataField,
                     cancellationToken: cancellationToken);
                 if (decision.IsAllowed)
                 {

@@ -11,7 +11,7 @@ public sealed class GovernancePlaneTests
     public async Task StaticPolicyEngineResolvesRoleCapabilitiesAndDenyOverridesAllow()
     {
         var permission = new GovernancePermission(GovernanceActions.InvokeTool, GovernanceResourceKind.Tool);
-        var capability = new Capability("tool.invoke", [permission]);
+        var capability = new CapabilityDefinition("tool.invoke", [permission]);
         var role = new GovernanceRole("operator", ["tool.invoke"]);
         var scope = await ResolveScopeAsync(new ExecutionScopeGrant(
             Identity(),
@@ -89,11 +89,18 @@ public sealed class GovernancePlaneTests
 
         var allowed = await toolAuthorisation.AuthoriseAsync(scope, toolId, invocation.Id);
         var denied = await toolAuthorisation.AuthoriseAsync(scope, "tool-outside-scope", invocation.Id);
+        var crossTenant = await service.AuthoriseAsync(new AuthorisationRequest(
+            scope,
+            GovernanceActions.InvokeTool,
+            Resource(Guid.NewGuid(), GovernanceResourceKind.Tool, toolId),
+            invocation.Id));
 
         Assert.True(allowed.IsAllowed);
         Assert.False(denied.IsAllowed);
+        Assert.False(crossTenant.IsAllowed);
+        Assert.Equal("TenantBoundaryDenied", crossTenant.ReasonCode);
         var policyNodes = await graph.GetNodesAsync(tenantId, ExecutionNodeType.PolicyDecision);
-        Assert.Collection(policyNodes, _ => { }, _ => { });
+        Assert.Collection(policyNodes, _ => { }, _ => { }, _ => { });
         Assert.True(bool.Parse(policyNodes.Single(node =>
             node.Attributes["authorisationDecisionId"] == allowed.Id.ToString("D")).Attributes["allowed"]));
         var governed = await graph.GetRelationshipsAsync(
@@ -101,7 +108,7 @@ public sealed class GovernancePlaneTests
             invocation.Id,
             ExecutionGraphDirection.Outgoing,
             ExecutionRelationshipType.GovernedBy);
-        Assert.Collection(governed, _ => { }, _ => { });
+        Assert.Collection(governed, _ => { }, _ => { }, _ => { });
         Assert.Equal(allowed.Id.ToString("D"), policyNodes.Single(node =>
             bool.Parse(node.Attributes["allowed"])).Attributes["authorisationDecisionId"]);
     }
@@ -164,6 +171,58 @@ public sealed class GovernancePlaneTests
 
         Assert.Equal(5, calls);
         Assert.Equal(6, (await graph.GetNodesAsync(tenantId, ExecutionNodeType.PolicyDecision)).Count);
+    }
+
+    [Fact]
+    public async Task CapabilityGuardRejectsAnInvalidResourceKindWithoutCallingTheOperation()
+    {
+        var scope = await ResolveScopeAsync(new ExecutionScopeGrant(Identity()));
+        var graph = new InMemoryExecutionGraph();
+        var executor = new GovernedOperationExecutor(
+            new AuthorisationService(AllowPolicyEngine(GovernanceActions.InvokeTool, GovernanceResourceKind.Tool),
+                new ExecutionGraphAuthorisationAuditSink(graph)));
+        var invoked = false;
+
+        await Assert.ThrowsAsync<ArgumentException>(async () =>
+            await executor.ExecuteCapabilityAsync(
+                scope,
+                Capability.InvokeTool,
+                Resource(scope.TenantId, GovernanceResourceKind.DataAsset, "asset-a"),
+                _ =>
+                {
+                    invoked = true;
+                    return ValueTask.FromResult(true);
+                }));
+
+        Assert.False(invoked);
+        Assert.Empty(await graph.GetNodesAsync(scope.TenantId, ExecutionNodeType.PolicyDecision));
+    }
+
+    [Fact]
+    public async Task MissingPermissionIsAuditedAndPreventsToolExecution()
+    {
+        var tenantId = Guid.NewGuid();
+        var scope = await ResolveScopeAsync(new ExecutionScopeGrant(
+            Identity(tenantId),
+            resourceBoundaries: [Boundary(GovernanceResourceKind.Tool, "tool-a")]));
+        var graph = new InMemoryExecutionGraph();
+        var executor = new GovernedOperationExecutor(
+            new AuthorisationService(
+                AllowPolicyEngine(GovernanceActions.InvokeTool, GovernanceResourceKind.Tool),
+                new ExecutionGraphAuthorisationAuditSink(graph)));
+        var invoked = false;
+
+        var denied = await Assert.ThrowsAsync<AuthorisationDeniedException>(async () =>
+            await executor.ExecuteToolAsync(scope, "tool-a", _ =>
+            {
+                invoked = true;
+                return ValueTask.FromResult(true);
+            }));
+
+        Assert.False(invoked);
+        Assert.Equal("PermissionNotGranted", denied.Decision.ReasonCode);
+        var audit = Assert.Single(await graph.GetNodesAsync(tenantId, ExecutionNodeType.PolicyDecision));
+        Assert.Equal("False", audit.Attributes["allowed"]);
     }
 
     [Fact]
@@ -324,6 +383,36 @@ public sealed class GovernancePlaneTests
     }
 
     [Fact]
+    public async Task DataSourceDiscoveryRequiresAndAuditsItsCapability()
+    {
+        var tenantId = Guid.NewGuid();
+        const string subjectId = "user-a";
+        var source = new DataSourceReference("sql", "source-a", DataSourceKind.SqlServer);
+        var sourceResourceId =
+            $"{source.Kind}:{source.ConnectorId.Length}:{source.ConnectorId}:{source.SourceId.Length}:{source.SourceId}";
+        var scope = await ResolveScopeAsync(new ExecutionScopeGrant(
+            Identity(tenantId, subjectId),
+            permissions: [Permission(GovernanceActions.DiscoverData, GovernanceResourceKind.DataSource)],
+            resourceBoundaries: [Boundary(GovernanceResourceKind.DataSource, sourceResourceId)]));
+        var graph = new InMemoryExecutionGraph();
+        var dataAuthorisation = new GovernanceDataAuthorisation(
+            new FixedExecutionScopeAccessor(scope),
+            new AuthorisationService(
+                AllowPolicyEngine(GovernanceActions.DiscoverData, GovernanceResourceKind.DataSource),
+                new ExecutionGraphAuthorisationAuditSink(graph)));
+
+        var decision = await dataAuthorisation.AuthoriseAsync(new DataAuthorisationRequest(
+            new DataAccessScope(tenantId, subjectId),
+            DataAccessOperation.Discover,
+            sources: [source]));
+
+        Assert.True(decision.IsAllowed);
+        Assert.Contains(source, decision.AllowedSources);
+        var audit = Assert.Single(await graph.GetNodesAsync(tenantId, ExecutionNodeType.PolicyDecision));
+        Assert.Equal(GovernanceActions.DiscoverData, audit.Attributes["action"]);
+    }
+
+    [Fact]
     public async Task AgentScopeCannotBeExpandedBeyondParentGrantsOrAgentBoundary()
     {
         var tenantId = Guid.NewGuid();
@@ -342,19 +431,27 @@ public sealed class GovernancePlaneTests
             maximumDataClassification: DataClassification.Internal);
         var scopeManager = ScopeManagerFor(parentGrant);
         var parent = await scopeManager.ResolveAsync(tenantId, parentGrant.Identity.SubjectId);
+        var agentIdentity = new AgentIdentity(tenantId, parent.SubjectId, "agent-child");
+        var delegation = new AgentScopeDelegationRequest(
+            "agent-child",
+            roleIds: ["operator"],
+            capabilityIds: ["read-data"],
+            permissions: [dataPermission],
+            resourceBoundaries: [Boundary(GovernanceResourceKind.DataAsset, "asset-a")],
+            maximumDataClassification: DataClassification.Public);
         var child = scopeManager.CreateAgentScope(
             parent,
-            new AgentScopeDelegationRequest(
-                "agent-child",
-                roleIds: ["operator"],
-                capabilityIds: ["read-data"],
-                permissions: [dataPermission],
-                resourceBoundaries: [Boundary(GovernanceResourceKind.DataAsset, "asset-a")],
-                maximumDataClassification: DataClassification.Public));
+            agentIdentity,
+            delegation);
 
         Assert.Equal(parent.Id, child.ParentScopeId);
         Assert.Equal(tenantId, child.TenantId);
         Assert.Equal(GovernanceActorKind.Agent, child.ActorKind);
+        Assert.Equal(agentIdentity.AgentId, child.ActorId);
+        Assert.Throws<InvalidOperationException>(() => scopeManager.CreateAgentScope(
+            parent,
+            new AgentIdentity(Guid.NewGuid(), parent.SubjectId, "agent-child"),
+            delegation));
         Assert.Throws<InvalidOperationException>(() => scopeManager.CreateAgentScope(
             parent,
             new AgentScopeDelegationRequest(

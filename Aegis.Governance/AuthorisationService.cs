@@ -6,11 +6,16 @@ public sealed class AuthorisationService : IAuthorisationService
 {
     private readonly IPolicyEngine _policyEngine;
     private readonly IAuthorisationAuditSink _auditSink;
+    private readonly ScopeGuard _scopeGuard;
 
-    public AuthorisationService(IPolicyEngine policyEngine, IAuthorisationAuditSink auditSink)
+    public AuthorisationService(
+        IPolicyEngine policyEngine,
+        IAuthorisationAuditSink auditSink,
+        ScopeGuard? scopeGuard = null)
     {
         _policyEngine = policyEngine ?? throw new ArgumentNullException(nameof(policyEngine));
         _auditSink = auditSink ?? throw new ArgumentNullException(nameof(auditSink));
+        _scopeGuard = scopeGuard ?? new ScopeGuard();
     }
 
     public async ValueTask<AuthorisationDecision> AuthoriseAsync(
@@ -21,7 +26,7 @@ public sealed class AuthorisationService : IAuthorisationService
         cancellationToken.ThrowIfCancellationRequested();
 
         PolicyEvaluationResult? evaluation = null;
-        var deniedReason = GetBoundaryDenial(request);
+        var deniedReason = _scopeGuard.GetDenialReason(request);
         if (deniedReason is null)
         {
             try
@@ -71,34 +76,5 @@ public sealed class AuthorisationService : IAuthorisationService
         }
 
         return decision;
-    }
-
-    private static string? GetBoundaryDenial(AuthorisationRequest request)
-    {
-        var scope = request.Scope;
-        var resource = request.Resource;
-        if (!scope.IsAuthenticated)
-        {
-            return "IdentityNotAuthenticated";
-        }
-
-        if (scope.TenantId != resource.TenantId)
-        {
-            return "TenantBoundaryDenied";
-        }
-
-        if (!scope.Contains(resource))
-        {
-            return "ScopeBoundaryDenied";
-        }
-
-        if (scope.ActorKind == GovernanceActorKind.Agent &&
-            request.Action == GovernanceActions.InvokeAgent &&
-            (scope.AgentBoundary is null || !scope.AgentBoundary.AllowsChild(resource.Id)))
-        {
-            return "AgentBoundaryDenied";
-        }
-
-        return null;
     }
 }

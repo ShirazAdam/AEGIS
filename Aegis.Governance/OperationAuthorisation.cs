@@ -6,52 +6,51 @@ public sealed class OperationAuthorisation :
     IModelAuthorisation,
     IMcpServerAuthorisation
 {
-    private readonly IAuthorisationService _authorisationService;
+    private readonly CapabilityGuard _capabilityGuard;
 
     public OperationAuthorisation(IAuthorisationService authorisationService) =>
-        _authorisationService = authorisationService ?? throw new ArgumentNullException(nameof(authorisationService));
+        _capabilityGuard = new CapabilityGuard(authorisationService);
 
     public ValueTask<AuthorisationDecision> AuthoriseAsync(
         ExecutionScope scope,
         string toolId,
         Guid? executionNodeId = null,
         CancellationToken cancellationToken = default) =>
-        AuthoriseAsync(scope, GovernanceActions.InvokeTool, GovernanceResourceKind.Tool, toolId, executionNodeId, cancellationToken);
+        AuthoriseAsync(scope, Capability.InvokeTool, GovernanceResourceKind.Tool, toolId, executionNodeId, cancellationToken);
 
     ValueTask<AuthorisationDecision> IAgentAuthorisation.AuthoriseAsync(
         ExecutionScope scope,
         string agentId,
         Guid? executionNodeId,
         CancellationToken cancellationToken) =>
-        AuthoriseAsync(scope, GovernanceActions.InvokeAgent, GovernanceResourceKind.Agent, agentId, executionNodeId, cancellationToken);
+        AuthoriseAsync(scope, Capability.InvokeAgent, GovernanceResourceKind.Agent, agentId, executionNodeId, cancellationToken);
 
     ValueTask<AuthorisationDecision> IModelAuthorisation.AuthoriseAsync(
         ExecutionScope scope,
         string modelId,
         Guid? executionNodeId,
         CancellationToken cancellationToken) =>
-        AuthoriseAsync(scope, GovernanceActions.SelectModel, GovernanceResourceKind.Model, modelId, executionNodeId, cancellationToken);
+        AuthoriseAsync(scope, Capability.SelectModel, GovernanceResourceKind.Model, modelId, executionNodeId, cancellationToken);
 
     ValueTask<AuthorisationDecision> IMcpServerAuthorisation.AuthoriseAsync(
         ExecutionScope scope,
         string serverId,
         Guid? executionNodeId,
         CancellationToken cancellationToken) =>
-        AuthoriseAsync(scope, GovernanceActions.UseMcpServer, GovernanceResourceKind.McpServer, serverId, executionNodeId, cancellationToken);
+        AuthoriseAsync(scope, Capability.UseMcpServer, GovernanceResourceKind.McpServer, serverId, executionNodeId, cancellationToken);
 
     private ValueTask<AuthorisationDecision> AuthoriseAsync(
         ExecutionScope scope,
-        string action,
+        Capability capability,
         GovernanceResourceKind resourceKind,
         string resourceId,
         Guid? executionNodeId,
         CancellationToken cancellationToken) =>
-        _authorisationService.AuthoriseAsync(
-            new AuthorisationRequest(
-                scope,
-                action,
-                Resource(scope, resourceKind, resourceId),
-                executionNodeId),
+        _capabilityGuard.AuthoriseAsync(
+            scope,
+            capability,
+            Resource(scope, resourceKind, resourceId),
+            executionNodeId,
             cancellationToken);
 
     private static GovernanceResource Resource(
@@ -67,15 +66,34 @@ public sealed class OperationAuthorisation :
 public sealed class GovernedOperationExecutor : IGovernedOperationExecutor
 {
     private readonly IAuthorisationService _authorisationService;
+    private readonly CapabilityGuard _capabilityGuard;
 
-    public GovernedOperationExecutor(IAuthorisationService authorisationService) =>
+    public GovernedOperationExecutor(IAuthorisationService authorisationService)
+    {
         _authorisationService = authorisationService ?? throw new ArgumentNullException(nameof(authorisationService));
+        _capabilityGuard = new CapabilityGuard(authorisationService);
+    }
 
     public ValueTask<TResult> ExecuteAsync<TResult>(
         AuthorisationRequest request,
         Func<CancellationToken, ValueTask<TResult>> operation,
         CancellationToken cancellationToken = default) =>
-        ExecuteAfterAuthorisationAsync(request, operation, cancellationToken);
+        ExecuteAfterAuthorisationAsync(
+            token => _authorisationService.AuthoriseAsync(request, token),
+            operation,
+            cancellationToken);
+
+    public ValueTask<TResult> ExecuteCapabilityAsync<TResult>(
+        ExecutionScope scope,
+        Capability capability,
+        GovernanceResource resource,
+        Func<CancellationToken, ValueTask<TResult>> operation,
+        Guid? executionNodeId = null,
+        CancellationToken cancellationToken = default) =>
+        ExecuteAfterAuthorisationAsync(
+            token => _capabilityGuard.AuthoriseAsync(scope, capability, resource, executionNodeId, token),
+            operation,
+            cancellationToken);
 
     public ValueTask<TResult> ExecuteToolAsync<TResult>(
         ExecutionScope scope,
@@ -83,13 +101,12 @@ public sealed class GovernedOperationExecutor : IGovernedOperationExecutor
         Func<CancellationToken, ValueTask<TResult>> operation,
         Guid? executionNodeId = null,
         CancellationToken cancellationToken = default) =>
-        ExecuteAsync(
-            new AuthorisationRequest(
-                scope,
-                GovernanceActions.InvokeTool,
-                Resource(scope, GovernanceResourceKind.Tool, toolId),
-                executionNodeId),
+        ExecuteCapabilityAsync(
+            scope,
+            Capability.InvokeTool,
+            Resource(scope, GovernanceResourceKind.Tool, toolId),
             operation,
+            executionNodeId,
             cancellationToken);
 
     public ValueTask<TResult> ExecuteDataAsync<TResult>(
@@ -98,9 +115,12 @@ public sealed class GovernedOperationExecutor : IGovernedOperationExecutor
         Func<CancellationToken, ValueTask<TResult>> operation,
         Guid? executionNodeId = null,
         CancellationToken cancellationToken = default) =>
-        ExecuteAsync(
-            new AuthorisationRequest(scope, GovernanceActions.AccessData, resource, executionNodeId),
+        ExecuteCapabilityAsync(
+            scope,
+            Capability.AccessData,
+            resource,
             operation,
+            executionNodeId,
             cancellationToken);
 
     public ValueTask<TResult> ExecuteAgentAsync<TResult>(
@@ -109,13 +129,12 @@ public sealed class GovernedOperationExecutor : IGovernedOperationExecutor
         Func<CancellationToken, ValueTask<TResult>> operation,
         Guid? executionNodeId = null,
         CancellationToken cancellationToken = default) =>
-        ExecuteAsync(
-            new AuthorisationRequest(
-                scope,
-                GovernanceActions.InvokeAgent,
-                Resource(scope, GovernanceResourceKind.Agent, agentId),
-                executionNodeId),
+        ExecuteCapabilityAsync(
+            scope,
+            Capability.InvokeAgent,
+            Resource(scope, GovernanceResourceKind.Agent, agentId),
             operation,
+            executionNodeId,
             cancellationToken);
 
     public ValueTask<TResult> ExecuteModelSelectionAsync<TResult>(
@@ -124,13 +143,12 @@ public sealed class GovernedOperationExecutor : IGovernedOperationExecutor
         Func<CancellationToken, ValueTask<TResult>> operation,
         Guid? executionNodeId = null,
         CancellationToken cancellationToken = default) =>
-        ExecuteAsync(
-            new AuthorisationRequest(
-                scope,
-                GovernanceActions.SelectModel,
-                Resource(scope, GovernanceResourceKind.Model, modelId),
-                executionNodeId),
+        ExecuteCapabilityAsync(
+            scope,
+            Capability.SelectModel,
+            Resource(scope, GovernanceResourceKind.Model, modelId),
             operation,
+            executionNodeId,
             cancellationToken);
 
     public ValueTask<TResult> ExecuteMcpServerAsync<TResult>(
@@ -139,23 +157,23 @@ public sealed class GovernedOperationExecutor : IGovernedOperationExecutor
         Func<CancellationToken, ValueTask<TResult>> operation,
         Guid? executionNodeId = null,
         CancellationToken cancellationToken = default) =>
-        ExecuteAsync(
-            new AuthorisationRequest(
-                scope,
-                GovernanceActions.UseMcpServer,
-                Resource(scope, GovernanceResourceKind.McpServer, serverId),
-                executionNodeId),
+        ExecuteCapabilityAsync(
+            scope,
+            Capability.UseMcpServer,
+            Resource(scope, GovernanceResourceKind.McpServer, serverId),
             operation,
+            executionNodeId,
             cancellationToken);
 
     private async ValueTask<TResult> ExecuteAfterAuthorisationAsync<TResult>(
-        AuthorisationRequest request,
+        Func<CancellationToken, ValueTask<AuthorisationDecision>> authorise,
         Func<CancellationToken, ValueTask<TResult>> operation,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(authorise);
         ArgumentNullException.ThrowIfNull(operation);
         cancellationToken.ThrowIfCancellationRequested();
-        var decision = await _authorisationService.AuthoriseAsync(request, cancellationToken);
+        var decision = await authorise(cancellationToken);
         if (!decision.IsAllowed)
         {
             throw new AuthorisationDeniedException(decision);

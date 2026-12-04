@@ -75,9 +75,30 @@ public sealed class ScopeManager : IScopeManager
     {
         ArgumentNullException.ThrowIfNull(parent);
         ArgumentNullException.ThrowIfNull(request);
+        return CreateAgentScope(
+            parent,
+            new AgentIdentity(parent.TenantId, parent.SubjectId, request.AgentId),
+            request);
+    }
+
+    public ExecutionScope CreateAgentScope(
+        ExecutionScope parent,
+        AgentIdentity agentIdentity,
+        AgentScopeDelegationRequest request)
+    {
+        ArgumentNullException.ThrowIfNull(parent);
+        ArgumentNullException.ThrowIfNull(agentIdentity);
+        ArgumentNullException.ThrowIfNull(request);
         if (!parent.IsAuthenticated)
         {
             throw new InvalidOperationException("Unauthenticated scopes cannot delegate agent authority.");
+        }
+
+        if (agentIdentity.TenantId != parent.TenantId ||
+            !StringComparer.Ordinal.Equals(agentIdentity.SubjectId, parent.SubjectId) ||
+            !StringComparer.Ordinal.Equals(agentIdentity.AgentId, request.AgentId))
+        {
+            throw new InvalidOperationException("The agent identity must remain within the parent tenant, subject and requested agent.");
         }
 
         var target = new GovernanceResourceBoundary(GovernanceResourceKind.Agent, request.AgentId);
@@ -116,11 +137,7 @@ public sealed class ScopeManager : IScopeManager
             throw new InvalidOperationException("A delegated agent cannot raise its data-classification ceiling.");
         }
 
-        var childIdentity = new ExecutionIdentity(
-            parent.TenantId,
-            parent.SubjectId,
-            GovernanceActorKind.Agent,
-            request.AgentId);
+        var childIdentity = agentIdentity.ToExecutionIdentity();
         var childBoundary = new AgentBoundary(
             request.AgentId,
             request.AllowedChildAgentIds,

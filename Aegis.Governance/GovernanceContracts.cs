@@ -29,6 +29,18 @@ public enum PolicyEffect
     Allow
 }
 
+public enum Capability
+{
+    DiscoverDataSources,
+    GenerateDataContext,
+    ReadDataField,
+    AccessData,
+    InvokeTool,
+    InvokeAgent,
+    SelectModel,
+    UseMcpServer
+}
+
 public sealed record GovernanceResource
 {
     public Guid TenantId { get; }
@@ -108,12 +120,12 @@ public sealed record GovernancePermission
         (parent.ResourceId is null || StringComparer.Ordinal.Equals(ResourceId, parent.ResourceId));
 }
 
-public sealed record Capability
+public sealed record CapabilityDefinition
 {
     public string Id { get; }
     public IReadOnlySet<GovernancePermission> Permissions { get; }
 
-    public Capability(string id, IEnumerable<GovernancePermission> permissions)
+    public CapabilityDefinition(string id, IEnumerable<GovernancePermission> permissions)
     {
         Id = GovernanceValidation.Token(id, nameof(id));
         Permissions = GovernanceValidation.Snapshot(permissions).ToFrozenSet();
@@ -223,6 +235,28 @@ public sealed record ExecutionIdentity
         ActorKind = actorKind;
         ActorId = GovernanceValidation.Required(actorId, nameof(actorId));
     }
+}
+
+public sealed record AgentIdentity
+{
+    public Guid TenantId { get; }
+    public string SubjectId { get; }
+    public string AgentId { get; }
+
+    public AgentIdentity(Guid tenantId, string subjectId, string agentId)
+    {
+        if (tenantId == Guid.Empty)
+        {
+            throw new ArgumentException("An agent tenant identifier is required.", nameof(tenantId));
+        }
+
+        TenantId = tenantId;
+        SubjectId = GovernanceValidation.Required(subjectId, nameof(subjectId));
+        AgentId = GovernanceValidation.Required(agentId, nameof(agentId));
+    }
+
+    public ExecutionIdentity ToExecutionIdentity() =>
+        new(TenantId, SubjectId, GovernanceActorKind.Agent, AgentId);
 }
 
 public sealed record AgentBoundary
@@ -436,6 +470,11 @@ public interface IScopeManager
         CancellationToken cancellationToken = default);
 
     ExecutionScope CreateAgentScope(ExecutionScope parent, AgentScopeDelegationRequest request);
+
+    ExecutionScope CreateAgentScope(
+        ExecutionScope parent,
+        AgentIdentity agentIdentity,
+        AgentScopeDelegationRequest request);
 }
 
 public sealed record AuthorisationRequest
@@ -595,6 +634,14 @@ public interface IGovernedOperationExecutor
     ValueTask<TResult> ExecuteAsync<TResult>(
         AuthorisationRequest request,
         Func<CancellationToken, ValueTask<TResult>> operation,
+        CancellationToken cancellationToken = default);
+
+    ValueTask<TResult> ExecuteCapabilityAsync<TResult>(
+        ExecutionScope scope,
+        Capability capability,
+        GovernanceResource resource,
+        Func<CancellationToken, ValueTask<TResult>> operation,
+        Guid? executionNodeId = null,
         CancellationToken cancellationToken = default);
 
     ValueTask<TResult> ExecuteToolAsync<TResult>(

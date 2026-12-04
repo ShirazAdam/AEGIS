@@ -4,12 +4,12 @@ namespace Aegis.Governance;
 
 public sealed class StaticPolicyEngine : IPolicyEngine
 {
-    private readonly IReadOnlyDictionary<string, Capability> _capabilities;
+    private readonly IReadOnlyDictionary<string, CapabilityDefinition> _capabilities;
     private readonly IReadOnlyDictionary<string, GovernanceRole> _roles;
     private readonly IReadOnlyList<(GovernancePolicy Policy, GovernancePolicyRule Rule)> _rules;
 
     public StaticPolicyEngine(
-        IEnumerable<Capability> capabilities,
+        IEnumerable<CapabilityDefinition> capabilities,
         IEnumerable<GovernanceRole> roles,
         IEnumerable<GovernancePolicy> policies)
     {
