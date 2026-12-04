@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <ItemGroup>
+    <ProjectReference Include="..\Aegis.Abstractions\Aegis.Abstractions.csproj" />
+    <ProjectReference Include="..\Aegis.Core\Aegis.Core.csproj" />
+    <ProjectReference Include="..\Aegis.Orleans\Aegis.Orleans.csproj" />
+    <ProjectReference Include="..\Aegis.ExecutionGraph\Aegis.ExecutionGraph.csproj" />
+    <ProjectReference Include="..\Aegis.Orchestration\Aegis.Orchestration.csproj" />
+    <ProjectReference Include="..\Aegis.DataContext\Aegis.DataContext.csproj" />
+    <ProjectReference Include="..\Aegis.DataDiscovery\Aegis.DataDiscovery.csproj" />
+    <ProjectReference Include="..\Aegis.Governance\Aegis.Governance.csproj" />
+    <ProjectReference Include="..\Aegis.Providers\Aegis.Providers.csproj" />
+    <ProjectReference Include="..\Aegis.Agents\Aegis.Agents.csproj" />
+    <ProjectReference Include="..\Aegis.Tools\Aegis.Tools.csproj" />
+    <ProjectReference Include="..\Aegis.Mcp\Aegis.Mcp.csproj" />
+    <ProjectReference Include="..\Aegis.Models\Aegis.Models.csproj" />
+    <ProjectReference Include="..\Aegis.Audit\Aegis.Audit.csproj" />
+    <ProjectReference Include="..\Aegis.Observability\Aegis.Observability.csproj" />
+    <ProjectReference Include="..\Aegis.Persistence\Aegis.Persistence.csproj" />
+    <ProjectReference Include="..\Aegis.Security\Aegis.Security.csproj" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+</Project>

@@ -1,0 +1,42 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Aegis.Abstractions\Aegis.Abstractions.csproj" />
+    <ProjectReference Include="..\Aegis.Core\Aegis.Core.csproj" />
+    <ProjectReference Include="..\Aegis.Orleans\Aegis.Orleans.csproj" />
+    <ProjectReference Include="..\Aegis.ExecutionGraph\Aegis.ExecutionGraph.csproj" />
+    <ProjectReference Include="..\Aegis.Orchestration\Aegis.Orchestration.csproj" />
+    <ProjectReference Include="..\Aegis.DataContext\Aegis.DataContext.csproj" />
+    <ProjectReference Include="..\Aegis.DataDiscovery\Aegis.DataDiscovery.csproj" />
+    <ProjectReference Include="..\Aegis.Governance\Aegis.Governance.csproj" />
+    <ProjectReference Include="..\Aegis.Providers\Aegis.Providers.csproj" />
+    <ProjectReference Include="..\Aegis.Agents\Aegis.Agents.csproj" />
+    <ProjectReference Include="..\Aegis.Tools\Aegis.Tools.csproj" />
+    <ProjectReference Include="..\Aegis.Mcp\Aegis.Mcp.csproj" />
+    <ProjectReference Include="..\Aegis.Models\Aegis.Models.csproj" />
+    <ProjectReference Include="..\Aegis.Audit\Aegis.Audit.csproj" />
+    <ProjectReference Include="..\Aegis.Observability\Aegis.Observability.csproj" />
+    <ProjectReference Include="..\Aegis.Persistence\Aegis.Persistence.csproj" />
+    <ProjectReference Include="..\Aegis.Security\Aegis.Security.csproj" />
+    <ProjectReference Include="..\Aegis.Api\Aegis.Api.csproj" />
+    <ProjectReference Include="..\Aegis.Web\Aegis.Web.csproj" />
+  </ItemGroup>
+
+</Project>

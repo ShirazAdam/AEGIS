@@ -1,2 +1,50 @@
 # AEGIS
 Agent Execution Graph Interconnected System Aegis is an Agent Operating System built on Microsoft Agent Framework and Microsoft Orleans, providing goal-driven execution, hierarchical orchestration, capability-governed agents, execution graphs, and full auditability across heterogeneous AI models, data and tools.
+
+## Solution structure
+
+The solution targets .NET 11 (`net11.0`) and keeps application hosts at the outer edge. `Aegis.Api` composes the application and infrastructure projects; `Aegis.Web` depends only on the core and shared abstractions. Production libraries do not reference either host, and the project-reference graph is checked for cycles by `Aegis.ArchitectureTests`.
+
+- **Core:** `Aegis.Abstractions`, `Aegis.Core`, `Aegis.Models`
+- **Application:** `Aegis.ExecutionGraph`, `Aegis.Governance`, `Aegis.Agents`, `Aegis.Orchestration`
+- **Adapters and infrastructure:** `Aegis.DataContext`, `Aegis.DataDiscovery`, `Aegis.Providers`, `Aegis.Tools`, `Aegis.Mcp`, `Aegis.Orleans`, `Aegis.Audit`, `Aegis.Observability`, `Aegis.Persistence`, `Aegis.Security`
+- **Hosts:** `Aegis.Api`, `Aegis.Web`
+- **Tests:** `Aegis.UnitTests`, `Aegis.IntegrationTests`, `Aegis.ArchitectureTests`
+
+The project boundaries outside the execution graph remain scaffolding. Orleans, Agent Framework and MCP packages or integrations should be introduced with the features that need them.
+
+## Execution graph
+
+`Aegis.ExecutionGraph` defines the graph as the conceptual system of record for execution entities and their provenance. `ExecutionNodeType` covers Goal, Task, Agent, Model, Provider, Fact, Source, Evidence, Decision, Validation, ToolInvocation, DataAsset, PolicyDecision and Artifact. `ExecutionRelationshipType` covers the directed relationships below; arrows show stored source-to-target direction (`Task → Goal` means the task depends on that goal). The graph validator rejects endpoint types outside these declared roles.
+
+| Relationship | Direction and allowed endpoint roles |
+| --- | --- |
+| `DependsOn` | Goal/Task → Goal/Task |
+| `AssignedTo` | Goal/Task → Agent |
+| `GeneratedBy` | Generated Fact/Evidence/Decision/Validation/ToolInvocation/DataAsset/PolicyDecision/Artifact → Goal/Task/Agent/Model/Provider/ToolInvocation |
+| `ValidatedBy` | Goal/Task/Fact/Evidence/Decision/ToolInvocation/DataAsset/Artifact → Validation |
+| `DerivedFrom` | Derived Fact/Evidence/Decision/DataAsset/Artifact → Fact/Source/Evidence/DataAsset/Artifact |
+| `Supports`, `Contradicts` | Evidence/Fact/Source/Validation/PolicyDecision → Goal/Task/Fact/Decision |
+| `Invoked` | Agent/Task/ToolInvocation → ToolInvocation/Model/Provider |
+| `RetrievedFrom` | Fact/Evidence/Artifact/DataAsset → Source/DataAsset |
+| `GovernedBy` | Goal/Task/Agent/Decision/ToolInvocation/DataAsset/Artifact → PolicyDecision |
+
+Every node and relationship carries a non-empty tenant GUID. Node and relationship identifiers are caller-supplied, non-empty GUIDs, unique within their respective tenant-scoped namespaces. `Create` helpers generate GUIDs and UTC timestamps. Records and string-valued attributes are immutable snapshots. Numeric node and relationship type values are persisted schema values; add future enum members without renumbering existing ones and update the database checks through a new migration. The graph is append-only: duplicate identifiers fail, and updates/deletes are not part of `IExecutionGraph`. Relationships must point to existing nodes in the same tenant, obey the endpoint-role rules, and cannot be self-links; `DependsOn` edges must also remain acyclic.
+
+`SqlServerExecutionGraph` is the API host's durable `IExecutionGraph` implementation. Its migration creates tenant-composite node/relationship keys and endpoint foreign keys. All graph queries include a tenant predicate; endpoint checks require the relationship and both nodes to share a tenant. Relationship writes are serialised per tenant with transaction-owned SQL application locks and serializable transactions. A dependency-closure table makes cycle checks and closure updates part of the same transaction as the relationship, audit and outbox inserts. `InMemoryExecutionGraph` remains available for tests and local use; its data is process-local and volatile.
+
+Each successful node or relationship append writes an immutable payload to `ExecutionGraphAuditEvents` and a matching `ExecutionGraphOutbox` row within the same SQL transaction. Triggers reject updates and deletes to graph rows and audit events. The outbox records pending graph changes atomically, but no publisher, consumer, retry worker, or delivery guarantee is implemented; rows accumulate until that work exists. Audit payloads do not yet include authenticated actor or correlation identifiers. Tenant filtering is enforced in this provider's contract and SQL, not by SQL Server row-level security; authentication and authorisation of the caller-supplied tenant ID remain host responsibilities. Direct SQL inserts can bypass relationship type, dependency-closure, audit and outbox validation, so graph writes must go through this provider and database access must be restricted accordingly.
+
+`GraphTraversalEngine.FindPathAsync` uses breadth-first search over directed outgoing relationships to return a shortest simple path, bounded by `maxDepth` (32 by default). A path preserves source-to-target edge order; absent endpoints or no matching path return `null`. `TraceDecisionAsync` captures direct supporting and contradicting inputs, governed policies and validations, then follows outgoing `DerivedFrom`, `RetrievedFrom` and `GeneratedBy` provenance edges up to its configured depth. The trace is an immutable best-effort read assembled from separate graph queries, not a transactionally consistent snapshot.
+
+### SQL Server operations
+
+Set `ConnectionStrings__ExecutionGraph` in the API environment or secret store; do not commit credentials. The API registers the SQL Server provider and does not migrate automatically. Apply the versioned, transactional migration explicitly before serving graph-backed operations:
+
+```powershell
+dotnet run --project Aegis.Api\Aegis.Api.csproj -- --migrate-execution-graph
+```
+
+The migration runner uses `dbo.AegisSchemaMigrations` to track applied scripts. The migration uses SQL Server's `ISJSON` function and requires SQL Server 2016 or later. The migration identity needs schema-creation permissions; the runtime identity needs access to the graph, audit and outbox tables and permission to acquire SQL application locks. The integration tests use `AEGIS_SQLSERVER_CONNECTION_STRING` and skip when it is unset.
+
+Back up and restore the whole database using the organisation's SQL Server backup policy, including the graph, dependency-closure, audit, outbox and migration-history tables from the same consistent backup. Test restores and rerun the migration command afterwards. Selective table restores and automated dependency-closure repair are not supported. Audit/outbox retention, outbox dispatch, actor attribution, SQL row-level security and migration rollback tooling are also not implemented; audit and outbox storage grows without bound until an operational policy is added.

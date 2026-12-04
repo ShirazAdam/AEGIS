@@ -1,0 +1,32 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.SqlClient" Version="8.0.0" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="17.14.1" />
+    <PackageReference Include="xunit" Version="2.9.3" />
+    <PackageReference Include="xunit.runner.visualstudio" Version="3.1.5" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Aegis.Api\Aegis.Api.csproj" />
+    <ProjectReference Include="..\Aegis.Orleans\Aegis.Orleans.csproj" />
+    <ProjectReference Include="..\Aegis.DataContext\Aegis.DataContext.csproj" />
+    <ProjectReference Include="..\Aegis.DataDiscovery\Aegis.DataDiscovery.csproj" />
+    <ProjectReference Include="..\Aegis.Providers\Aegis.Providers.csproj" />
+    <ProjectReference Include="..\Aegis.Tools\Aegis.Tools.csproj" />
+    <ProjectReference Include="..\Aegis.Mcp\Aegis.Mcp.csproj" />
+    <ProjectReference Include="..\Aegis.Persistence\Aegis.Persistence.csproj" />
+  </ItemGroup>
+
+</Project>
