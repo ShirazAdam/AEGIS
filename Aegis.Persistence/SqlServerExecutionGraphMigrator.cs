@@ -10,7 +10,11 @@ public sealed class SqlServerExecutionGraphMigrator
     private static readonly Migration[] Migrations =
     [
         new("001_ExecutionGraph", "Aegis.Persistence.Migrations.001_ExecutionGraph.sql"),
-        new("002_ExecutionAuditEvents", "Aegis.Persistence.Migrations.002_ExecutionAuditEvents.sql")
+        new("002_ExecutionAuditEvents", "Aegis.Persistence.Migrations.002_ExecutionAuditEvents.sql"),
+        new("003_OrleansQuery", "Aegis.Persistence.Migrations.003_OrleansQuery.sql"),
+        new("004_OrleansGrainStorage", "Aegis.Persistence.Migrations.004_OrleansGrainStorage.sql"),
+        new("005_OrleansClustering", "Aegis.Persistence.Migrations.005_OrleansClustering.sql"),
+        new("006_OrleansReminders", "Aegis.Persistence.Migrations.006_OrleansReminders.sql")
     ];
     private readonly string _connectionString;
 

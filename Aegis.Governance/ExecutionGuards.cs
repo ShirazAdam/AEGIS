@@ -89,8 +89,11 @@ public sealed class CapabilityGuard
             Capability.AccessData when resourceKind is
                 GovernanceResourceKind.DataSource or
                 GovernanceResourceKind.DataAsset or
-                GovernanceResourceKind.DataField =>
+                GovernanceResourceKind.DataField or
+                GovernanceResourceKind.ExecutionEntity =>
                 GovernanceActions.AccessData,
+            Capability.ManageExecution when resourceKind == GovernanceResourceKind.ExecutionEntity =>
+                GovernanceActions.ManageExecution,
             Capability.InvokeTool when resourceKind == GovernanceResourceKind.Tool =>
                 GovernanceActions.InvokeTool,
             Capability.InvokeAgent when resourceKind == GovernanceResourceKind.Agent =>

@@ -254,6 +254,7 @@ public sealed class GovernedOperationExecutor : IGovernedOperationExecutor
             GovernanceResourceKind.Agent => AuditEventKind.Agent,
             GovernanceResourceKind.Model => AuditEventKind.Model,
             GovernanceResourceKind.McpServer => AuditEventKind.Mcp,
+            GovernanceResourceKind.ExecutionEntity => AuditEventKind.Task,
             _ => throw new ArgumentOutOfRangeException(nameof(resourceKind))
         };
 

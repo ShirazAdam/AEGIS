@@ -12,7 +12,8 @@ public enum GovernanceResourceKind
     DataField,
     Agent,
     Model,
-    McpServer
+    McpServer,
+    ExecutionEntity
 }
 
 public enum GovernanceActorKind
@@ -38,7 +39,8 @@ public enum Capability
     InvokeTool,
     InvokeAgent,
     SelectModel,
-    UseMcpServer
+    UseMcpServer,
+    ManageExecution
 }
 
 public sealed record GovernanceResource
@@ -711,6 +713,7 @@ public static class GovernanceActions
     public const string InvokeAgent = "agent.invoke";
     public const string SelectModel = "model.select";
     public const string UseMcpServer = "mcp.server.use";
+    public const string ManageExecution = "execution.manage";
 }
 
 internal sealed class ExecutionIdentityPlaceholder

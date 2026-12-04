@@ -2,7 +2,11 @@ using Aegis.Audit;
 using Aegis.ExecutionGraph;
 using Aegis.Governance;
 using Aegis.Observability;
+using Aegis.Orleans;
 using Aegis.Persistence;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Orleans.Configuration;
+using Orleans.Hosting;
 
 var builder = WebApplication.CreateBuilder(args);
 var connectionString = builder.Configuration.GetConnectionString("ExecutionGraph");
@@ -31,6 +35,48 @@ builder.Services.AddSingleton<IAuthorisationAuditSink>(services =>
     new ExecutionGraphAuthorisationAuditSink(
         services.GetRequiredService<IExecutionGraph>(),
         services.GetRequiredService<IAuditEventStore>()));
+builder.Services.TryAddSingleton<ICurrentExecutionScopeAccessor, MissingExecutionScopeAccessor>();
+builder.Services.TryAddSingleton<IPolicyEngine>(_ =>
+    new StaticPolicyEngine(
+        Array.Empty<CapabilityDefinition>(),
+        Array.Empty<GovernanceRole>(),
+        Array.Empty<GovernancePolicy>()));
+builder.Services.TryAddSingleton<IAuthorisationService>(services =>
+    new AuthorisationService(
+        services.GetRequiredService<IPolicyEngine>(),
+        services.GetRequiredService<IAuthorisationAuditSink>()));
+builder.Services.TryAddSingleton<IGovernedOperationExecutor>(services =>
+    new GovernedOperationExecutor(
+        services.GetRequiredService<IAuthorisationService>(),
+        services.GetRequiredService<IAuditEventStore>()));
+builder.Services.TryAddSingleton<IRuntimeOperationAuthorizer, GovernedRuntimeOperationAuthorizer>();
+
+if (!string.IsNullOrWhiteSpace(connectionString))
+{
+    builder.Host.UseOrleans(siloBuilder =>
+    {
+        siloBuilder.Configure<ClusterOptions>(options =>
+        {
+            options.ClusterId = builder.Configuration["Orleans:ClusterId"] ?? "aegis-local";
+            options.ServiceId = builder.Configuration["Orleans:ServiceId"] ?? "Aegis";
+        });
+        siloBuilder.UseAdoNetClustering(options =>
+        {
+            options.Invariant = "Microsoft.Data.SqlClient";
+            options.ConnectionString = connectionString;
+        });
+        siloBuilder.AddAdoNetGrainStorage("AegisRuntime", options =>
+        {
+            options.Invariant = "Microsoft.Data.SqlClient";
+            options.ConnectionString = connectionString;
+        });
+        siloBuilder.UseAdoNetReminderService(options =>
+        {
+            options.Invariant = "Microsoft.Data.SqlClient";
+            options.ConnectionString = connectionString;
+        });
+    });
+}
 
 var app = builder.Build();
 

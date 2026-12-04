@@ -3,6 +3,10 @@
   <ItemGroup>
     <EmbeddedResource Include="Migrations\001_ExecutionGraph.sql" LogicalName="Aegis.Persistence.Migrations.001_ExecutionGraph.sql" />
     <EmbeddedResource Include="Migrations\002_ExecutionAuditEvents.sql" LogicalName="Aegis.Persistence.Migrations.002_ExecutionAuditEvents.sql" />
+    <EmbeddedResource Include="Migrations\003_OrleansQuery.sql" LogicalName="Aegis.Persistence.Migrations.003_OrleansQuery.sql" />
+    <EmbeddedResource Include="Migrations\004_OrleansGrainStorage.sql" LogicalName="Aegis.Persistence.Migrations.004_OrleansGrainStorage.sql" />
+    <EmbeddedResource Include="Migrations\005_OrleansClustering.sql" LogicalName="Aegis.Persistence.Migrations.005_OrleansClustering.sql" />
+    <EmbeddedResource Include="Migrations\006_OrleansReminders.sql" LogicalName="Aegis.Persistence.Migrations.006_OrleansReminders.sql" />
   </ItemGroup>
 
   <ItemGroup>

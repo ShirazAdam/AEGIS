@@ -3,6 +3,7 @@ using Aegis.DataContext;
 using Aegis.DataDiscovery;
 using Aegis.ExecutionGraph;
 using Aegis.Governance;
+using Aegis.Orleans;
 
 namespace Aegis.UnitTests;
 
@@ -69,6 +70,89 @@ public sealed class GovernancePlaneTests
 
         Assert.Equal(PolicyEffect.Deny, noMatchingAllow.Effect);
         Assert.Equal("NoMatchingAllowPolicy", noMatchingAllow.ReasonCode);
+    }
+
+    [Fact]
+    public async Task ExecutionMutationCapabilityIsRestrictedToExecutionEntitiesAndAudited()
+    {
+        var tenantId = Guid.NewGuid();
+        var entityId = Guid.NewGuid();
+        var resourceId = $"{RuntimeEntityKind.Task}:{entityId:D}";
+        var scope = await ResolveScopeAsync(new ExecutionScopeGrant(
+            Identity(tenantId),
+            permissions: [Permission(GovernanceActions.ManageExecution, GovernanceResourceKind.ExecutionEntity)],
+            resourceBoundaries: [Boundary(GovernanceResourceKind.ExecutionEntity, resourceId)]));
+        var graph = new InMemoryExecutionGraph();
+        var auditStore = new InMemoryAuditEventStore();
+        var authorisation = new AuthorisationService(
+            AllowPolicyEngine(GovernanceActions.ManageExecution, GovernanceResourceKind.ExecutionEntity),
+            new ExecutionGraphAuthorisationAuditSink(graph, auditStore));
+        var guard = new CapabilityGuard(authorisation);
+
+        var decision = await guard.AuthoriseAsync(
+            scope,
+            Capability.ManageExecution,
+            Resource(tenantId, GovernanceResourceKind.ExecutionEntity, resourceId));
+
+        Assert.True(decision.IsAllowed);
+        Assert.Single(await graph.GetNodesAsync(tenantId, ExecutionNodeType.PolicyDecision));
+        await Assert.ThrowsAsync<ArgumentException>(() => guard.AuthoriseAsync(
+            scope,
+            Capability.ManageExecution,
+            Resource(tenantId, GovernanceResourceKind.Tool, "reports.read")).AsTask());
+    }
+
+    [Fact]
+    public async Task OrleansRuntimeAuthorizerAuditsAllowedWorkAndRejectsMissingTrustedScope()
+    {
+        var tenantId = Guid.NewGuid();
+        var entityId = Guid.NewGuid();
+        var resourceId = $"{RuntimeEntityKind.Task}:{entityId:D}";
+        var scope = await ResolveScopeAsync(new ExecutionScopeGrant(
+            Identity(tenantId),
+            permissions: [Permission(GovernanceActions.ManageExecution, GovernanceResourceKind.ExecutionEntity)],
+            resourceBoundaries: [Boundary(GovernanceResourceKind.ExecutionEntity, resourceId)]));
+        var auditStore = new InMemoryAuditEventStore();
+        var graph = new InMemoryExecutionGraph();
+        var service = new AuthorisationService(
+            AllowPolicyEngine(GovernanceActions.ManageExecution, GovernanceResourceKind.ExecutionEntity),
+            new ExecutionGraphAuthorisationAuditSink(graph, auditStore));
+        var executor = new GovernedOperationExecutor(service, auditStore);
+        var authorizer = new GovernedRuntimeOperationAuthorizer(
+            new FixedExecutionScopeAccessor(scope),
+            executor);
+
+        var result = await authorizer.ExecuteAsync(
+            tenantId,
+            scope.ExecutionId,
+            RuntimeEntityKind.Task,
+            entityId,
+            write: true,
+            _ => ValueTask.FromResult(42));
+
+        Assert.Equal(42, result);
+        var executionEvents = await auditStore.GetExecutionEventsAsync(tenantId, scope.ExecutionId);
+        Assert.Collection(
+            executionEvents.Where(auditEvent => auditEvent.Name == "GovernedOperation"),
+            auditEvent => Assert.Equal(AuditEventPhase.Started, auditEvent.Phase),
+            auditEvent => Assert.Equal(AuditEventPhase.Completed, auditEvent.Phase));
+
+        var missingScopeAuthorizer = new GovernedRuntimeOperationAuthorizer(
+            new MissingExecutionScopeAccessor(),
+            executor);
+        var operationCalled = false;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => missingScopeAuthorizer.ExecuteAsync(
+            tenantId,
+            scope.ExecutionId,
+            RuntimeEntityKind.Task,
+            entityId,
+            write: true,
+            _ =>
+            {
+                operationCalled = true;
+                return ValueTask.FromResult(true);
+            }).AsTask());
+        Assert.False(operationCalled);
     }
 
     [Fact]

@@ -109,6 +109,50 @@ public sealed class AuditEvent
     public string? EventHash { get; }
     public bool IsPersisted => SequenceNumber > 0;
 
+    public static AuditEvent CreateObserved(
+        Guid eventId,
+        Guid tenantId,
+        Guid executionId,
+        AuditEventKind kind,
+        string name,
+        string actorId,
+        DateTimeOffset occurredAt,
+        IReadOnlyDictionary<string, string>? attributes = null) =>
+        Create(
+            tenantId,
+            executionId,
+            kind,
+            name,
+            actorId,
+            null,
+            AuditEventPhase.Observed,
+            occurredAt,
+            attributes ?? new Dictionary<string, string>(StringComparer.Ordinal),
+            eventId);
+
+    public static AuditEvent CreateUnpersisted(
+        Guid eventId,
+        Guid tenantId,
+        Guid executionId,
+        AuditEventKind kind,
+        string name,
+        string actorId,
+        Guid? operationId,
+        AuditEventPhase phase,
+        DateTimeOffset occurredAt,
+        IReadOnlyDictionary<string, string>? attributes = null) =>
+        Create(
+            tenantId,
+            executionId,
+            kind,
+            name,
+            actorId,
+            operationId,
+            phase,
+            occurredAt,
+            attributes ?? new Dictionary<string, string>(StringComparer.Ordinal),
+            eventId);
+
     internal static AuditEvent Create(
         Guid tenantId,
         Guid executionId,
@@ -200,7 +244,8 @@ public sealed record GoalEvent
         Guid tenantId,
         Guid executionId,
         string actorId,
-        DateTimeOffset? occurredAt = null) =>
+        DateTimeOffset? occurredAt = null,
+        Guid? eventId = null) =>
         AuditEvent.Create(
             tenantId,
             executionId,
@@ -210,7 +255,8 @@ public sealed record GoalEvent
             null,
             AuditEventPhase.Observed,
             occurredAt ?? DateTimeOffset.UtcNow,
-            new Dictionary<string, string> { ["goalId"] = GoalId.ToString("D"), ["status"] = Status });
+            new Dictionary<string, string> { ["goalId"] = GoalId.ToString("D"), ["status"] = Status },
+            eventId);
 }
 
 public sealed record TaskEvent
@@ -228,7 +274,8 @@ public sealed record TaskEvent
         Guid tenantId,
         Guid executionId,
         string actorId,
-        DateTimeOffset? occurredAt = null) =>
+        DateTimeOffset? occurredAt = null,
+        Guid? eventId = null) =>
         AuditEvent.Create(
             tenantId,
             executionId,
@@ -238,7 +285,8 @@ public sealed record TaskEvent
             null,
             AuditEventPhase.Observed,
             occurredAt ?? DateTimeOffset.UtcNow,
-            new Dictionary<string, string> { ["taskId"] = TaskId.ToString("D"), ["status"] = Status });
+            new Dictionary<string, string> { ["taskId"] = TaskId.ToString("D"), ["status"] = Status },
+            eventId);
 }
 
 public sealed record AgentEvent
@@ -629,10 +677,9 @@ public sealed record GovernedOperationEvent
         AuditEventPhase phase,
         string? outcomeCode = null)
     {
-        if (kind is not (AuditEventKind.Tool or AuditEventKind.Agent or AuditEventKind.Model or
-            AuditEventKind.Mcp or AuditEventKind.DataAccess))
+        if (!Enum.IsDefined(kind) || kind is AuditEventKind.Governance)
         {
-            throw new ArgumentOutOfRangeException(nameof(kind), "A governed operation must identify an executable resource kind.");
+            throw new ArgumentOutOfRangeException(nameof(kind), "Governed operation events require a defined action audit kind.");
         }
 
         Kind = kind;
