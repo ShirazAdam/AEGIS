@@ -3,7 +3,7 @@ using Aegis.DataContext;
 
 namespace Aegis.DataDiscovery;
 
-public sealed class InMemoryDataCatalog : IDataCatalog
+public sealed class InMemoryDataCatalogue : IDataCatalogue
 {
     private readonly ConcurrentDictionary<(Guid TenantId, Guid AssetId), IDataAsset> _assets = new();
 

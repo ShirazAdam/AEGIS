@@ -4,12 +4,12 @@ namespace Aegis.DataDiscovery;
 
 public sealed class MetadataDataContextProvider : IDataContextProvider
 {
-    private readonly IDataCatalog _catalog;
+    private readonly IDataCatalogue _catalogue;
     private readonly IDataAccessAuthoriser _authoriser;
 
-    public MetadataDataContextProvider(IDataCatalog catalog, IDataAccessAuthoriser authoriser)
+    public MetadataDataContextProvider(IDataCatalogue catalogue, IDataAccessAuthoriser authoriser)
     {
-        _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
+        _catalogue = catalogue ?? throw new ArgumentNullException(nameof(catalogue));
         _authoriser = authoriser ?? throw new ArgumentNullException(nameof(authoriser));
     }
 
@@ -47,7 +47,7 @@ public sealed class MetadataDataContextProvider : IDataContextProvider
             .Take(request.MaximumAssets)
             .ToArray();
         var omittedAssets = request.AssetIds.Count - authorisedIds.Length;
-        var catalogued = await _catalog.GetAssetsAsync(request.Scope, authorisedIds, cancellationToken);
+        var catalogued = await _catalogue.GetAssetsAsync(request.Scope, authorisedIds, cancellationToken);
         var assetsById = new Dictionary<Guid, IDataAsset>();
         foreach (var asset in catalogued)
         {

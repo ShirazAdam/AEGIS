@@ -15,8 +15,8 @@ public sealed class DataContextPlaneTests
         var confidentialField = NewField(scope.TenantId, assetId, source, DataClassification.Confidential);
         var unknownField = NewField(scope.TenantId, assetId, source, DataClassification.Unknown);
         var asset = NewAsset(scope.TenantId, assetId, source, [publicField, confidentialField, unknownField]);
-        var catalog = new InMemoryDataCatalog();
-        await catalog.UpsertAsync(scope, asset);
+        var catalogue = new InMemoryDataCatalogue();
+        await catalogue.UpsertAsync(scope, asset);
         var authoriser = new TestAuthoriser(request => new DataAuthorisationDecision(
             request.Scope,
             request.Operation,
@@ -24,7 +24,7 @@ public sealed class DataContextPlaneTests
             allowedAssetIds: [assetId],
             allowedFields: [new DataFieldReference(assetId, publicField.Id)],
             maximumClassification: DataClassification.Internal));
-        var provider = new MetadataDataContextProvider(catalog, authoriser);
+        var provider = new MetadataDataContextProvider(catalogue, authoriser);
 
         var context = await provider.CreateContextAsync(new DataContextRequest(scope, [assetId]));
 
@@ -45,7 +45,7 @@ public sealed class DataContextPlaneTests
             request.Operation,
             isAllowed: true,
             allowedAssetIds: [assetId]));
-        var provider = new MetadataDataContextProvider(new InMemoryDataCatalog(), authoriser);
+        var provider = new MetadataDataContextProvider(new InMemoryDataCatalogue(), authoriser);
 
         await Assert.ThrowsAsync<InvalidOperationException>(async () =>
             await provider.CreateContextAsync(new DataContextRequest(scope, [assetId])));
@@ -79,9 +79,9 @@ public sealed class DataContextPlaneTests
             NewProvenance(source),
             [targetField],
             [lineage]);
-        var catalog = new InMemoryDataCatalog();
-        await catalog.UpsertAsync(scope, sourceAsset);
-        await catalog.UpsertAsync(scope, targetAsset);
+        var catalogue = new InMemoryDataCatalogue();
+        await catalogue.UpsertAsync(scope, sourceAsset);
+        await catalogue.UpsertAsync(scope, targetAsset);
         var authoriser = new TestAuthoriser(request =>
         {
             var includeSource = request.AssetIds.Contains(sourceAssetId);
@@ -95,7 +95,7 @@ public sealed class DataContextPlaneTests
                     : [new DataFieldReference(targetAssetId, targetField.Id)],
                 maximumClassification: DataClassification.Internal);
         });
-        var provider = new MetadataDataContextProvider(catalog, authoriser);
+        var provider = new MetadataDataContextProvider(catalogue, authoriser);
 
         var scopedContext = await provider.CreateContextAsync(new DataContextRequest(scope, [targetAssetId]));
         var completeContext = await provider.CreateContextAsync(
@@ -131,7 +131,7 @@ public sealed class DataContextPlaneTests
             request.Operation,
             isAllowed: true,
             allowedSources: [allowedSource]));
-        var service = new DataDiscoveryService([connector], new InMemoryDataCatalog(), authoriser);
+        var service = new DataDiscoveryService([connector], new InMemoryDataCatalogue(), authoriser);
 
         var result = await service.DiscoverAsync(
             new DataDiscoveryRequest(scope, [allowedSource, deniedSource]));
@@ -156,7 +156,7 @@ public sealed class DataContextPlaneTests
             request.Operation,
             isAllowed: true,
             allowedSources: [source]));
-        var service = new DataDiscoveryService([connector], new InMemoryDataCatalog(), authoriser);
+        var service = new DataDiscoveryService([connector], new InMemoryDataCatalogue(), authoriser);
 
         var result = await service.DiscoverAsync(new DataDiscoveryRequest(scope, [source]));
 
@@ -186,25 +186,25 @@ public sealed class DataContextPlaneTests
             request.Operation,
             isAllowed: true,
             allowedSources: [source]));
-        var service = new DataDiscoveryService([connector], new InMemoryDataCatalog(), authoriser);
+        var service = new DataDiscoveryService([connector], new InMemoryDataCatalogue(), authoriser);
 
         await Assert.ThrowsAsync<InvalidOperationException>(async () =>
             await service.DiscoverAsync(new DataDiscoveryRequest(scope, [source])));
     }
 
     [Fact]
-    public async Task InMemoryCatalogIsolatesIdenticalAssetIdentifiersByTenant()
+    public async Task InMemoryCatalogueIsolatesIdenticalAssetIdentifiersByTenant()
     {
-        var catalog = new InMemoryDataCatalog();
+        var catalogue = new InMemoryDataCatalogue();
         var source = NewSource();
         var assetId = Guid.NewGuid();
         var firstScope = NewScope();
         var secondScope = NewScope();
-        await catalog.UpsertAsync(firstScope, NewAsset(firstScope.TenantId, assetId, source, []));
-        await catalog.UpsertAsync(secondScope, NewAsset(secondScope.TenantId, assetId, source, []));
+        await catalogue.UpsertAsync(firstScope, NewAsset(firstScope.TenantId, assetId, source, []));
+        await catalogue.UpsertAsync(secondScope, NewAsset(secondScope.TenantId, assetId, source, []));
 
-        var firstTenantAsset = Assert.Single(await catalog.GetAssetsAsync(firstScope, [assetId]));
-        var secondTenantAsset = Assert.Single(await catalog.GetAssetsAsync(secondScope, [assetId]));
+        var firstTenantAsset = Assert.Single(await catalogue.GetAssetsAsync(firstScope, [assetId]));
+        var secondTenantAsset = Assert.Single(await catalogue.GetAssetsAsync(secondScope, [assetId]));
 
         Assert.NotEqual(firstTenantAsset.TenantId, secondTenantAsset.TenantId);
         Assert.Equal(firstScope.TenantId, firstTenantAsset.TenantId);
@@ -228,7 +228,7 @@ public sealed class DataContextPlaneTests
             request.Operation,
             isAllowed: true,
             allowedSources: [source]));
-        var service = new DataDiscoveryService([connector], new InMemoryDataCatalog(), authoriser);
+        var service = new DataDiscoveryService([connector], new InMemoryDataCatalogue(), authoriser);
 
         var result = await service.DiscoverAsync(new DataDiscoveryRequest(scope, [source]));
 

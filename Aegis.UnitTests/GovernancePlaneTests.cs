@@ -305,11 +305,11 @@ public sealed class GovernancePlaneTests
         var dataAuthorisation = new GovernanceDataAuthorisation(
             new FixedExecutionScopeAccessor(delegatedScope),
             new AuthorisationService(engine, new ExecutionGraphAuthorisationAuditSink(graph)));
-        var catalog = new InMemoryDataCatalog();
-        await catalog.UpsertAsync(
+        var catalogue = new InMemoryDataCatalogue();
+        await catalogue.UpsertAsync(
             new DataAccessScope(tenantId, subjectId),
             asset);
-        var provider = new MetadataDataContextProvider(catalog, dataAuthorisation);
+        var provider = new MetadataDataContextProvider(catalogue, dataAuthorisation);
 
         var context = await provider.CreateContextAsync(new DataContextRequest(
             new DataAccessScope(tenantId, subjectId),

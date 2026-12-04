@@ -5,16 +5,16 @@ namespace Aegis.DataDiscovery;
 public sealed class DataDiscoveryService : IDataDiscoveryService
 {
     private readonly IReadOnlyDictionary<string, IDataConnector> _connectors;
-    private readonly IDataCatalog _catalog;
+    private readonly IDataCatalogue _catalogue;
     private readonly IDataAccessAuthoriser _authoriser;
 
     public DataDiscoveryService(
         IEnumerable<IDataConnector> connectors,
-        IDataCatalog catalog,
+        IDataCatalogue catalogue,
         IDataAccessAuthoriser authoriser)
     {
         ArgumentNullException.ThrowIfNull(connectors);
-        _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
+        _catalogue = catalogue ?? throw new ArgumentNullException(nameof(catalogue));
         _authoriser = authoriser ?? throw new ArgumentNullException(nameof(authoriser));
 
         var connectorMap = new Dictionary<string, IDataConnector>(StringComparer.Ordinal);
@@ -159,7 +159,7 @@ public sealed class DataDiscoveryService : IDataDiscoveryService
                         throw new InvalidOperationException("A connector returned inconsistent asset metadata or provenance.");
                     }
 
-                    await _catalog.UpsertAsync(request.Scope, asset, cancellationToken);
+                    await _catalogue.UpsertAsync(request.Scope, asset, cancellationToken);
                 }
 
                 var status = sourceResult.Status;

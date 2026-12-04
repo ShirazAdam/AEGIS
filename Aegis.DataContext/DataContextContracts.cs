@@ -728,7 +728,7 @@ public sealed record DataContextDocument
     }
 }
 
-public interface IDataCatalog
+public interface IDataCatalogue
 {
     ValueTask UpsertAsync(
         DataAccessScope scope,
