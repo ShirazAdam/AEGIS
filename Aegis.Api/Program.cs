@@ -1,6 +1,7 @@
 using Aegis.Audit;
 using Aegis.ExecutionGraph;
 using Aegis.Governance;
+using Aegis.Mcp;
 using Aegis.Observability;
 using Aegis.Orleans;
 using Aegis.Persistence;
@@ -12,6 +13,7 @@ using Orleans.Hosting;
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddAegisAgentFramework();
 builder.Services.AddAegisProviderFramework();
+builder.Services.AddAegisMcp();
 var connectionString = builder.Configuration.GetConnectionString("ExecutionGraph");
 
 if (args.Contains("--migrate-execution-graph", StringComparer.OrdinalIgnoreCase))

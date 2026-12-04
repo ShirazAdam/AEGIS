@@ -1,7 +1,10 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
   <ItemGroup>
+    <ProjectReference Include="..\Aegis.Agents\Aegis.Agents.csproj" />
     <ProjectReference Include="..\Aegis.Abstractions\Aegis.Abstractions.csproj" />
+    <ProjectReference Include="..\Aegis.Audit\Aegis.Audit.csproj" />
+    <ProjectReference Include="..\Aegis.Governance\Aegis.Governance.csproj" />
     <ProjectReference Include="..\Aegis.Tools\Aegis.Tools.csproj" />
   </ItemGroup>
 

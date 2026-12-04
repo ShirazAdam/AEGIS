@@ -181,7 +181,7 @@ public abstract class AgentFrameworkAegisAgent : IReasoningAgent
                 "A trusted, authenticated execution scope matching the agent request is required.");
         }
 
-        using var scopeLease = AgentFrameworkExecutionScope.Enter(scope);
+        using var scopeLease = AgentFrameworkExecutionScope.Enter(scope, AgentId);
         var conversation = _runtime.GrainFactory.GetGrain<IConversationGrain>(
             RuntimeGrainKey.Create(request.TenantId, request.ConversationId));
 
@@ -327,23 +327,44 @@ public sealed class ValidatorAgent : AgentFrameworkAegisAgent
     }
 }
 
+public sealed class AgentFrameworkCurrentAgentIdentityAccessor : ICurrentAgentIdentityAccessor
+{
+    public ValueTask<AgentIdentity?> GetCurrentAgentIdentityAsync(
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return ValueTask.FromResult(AgentFrameworkExecutionScope.CurrentAgentIdentity);
+    }
+}
+
 internal sealed class AgentFrameworkExecutionScope : IDisposable
 {
     private static readonly AsyncLocal<ExecutionScope?> AmbientScope = new();
+    private static readonly AsyncLocal<AgentIdentity?> AmbientAgentIdentity = new();
     private readonly ExecutionScope? _previous;
+    private readonly AgentIdentity? _previousAgentIdentity;
 
-    private AgentFrameworkExecutionScope(ExecutionScope scope)
+    private AgentFrameworkExecutionScope(ExecutionScope scope, string agentId)
     {
         _previous = AmbientScope.Value;
+        _previousAgentIdentity = AmbientAgentIdentity.Value;
         AmbientScope.Value = scope;
+        AmbientAgentIdentity.Value = new AgentIdentity(scope.TenantId, scope.SubjectId, agentId);
     }
 
     public static ExecutionScope? Current => AmbientScope.Value;
+    public static AgentIdentity? CurrentAgentIdentity => AmbientAgentIdentity.Value;
 
-    public static IDisposable Enter(ExecutionScope scope) =>
-        new AgentFrameworkExecutionScope(scope ?? throw new ArgumentNullException(nameof(scope)));
+    public static IDisposable Enter(ExecutionScope scope, string agentId) =>
+        new AgentFrameworkExecutionScope(
+            scope ?? throw new ArgumentNullException(nameof(scope)),
+            agentId ?? throw new ArgumentNullException(nameof(agentId)));
 
-    public void Dispose() => AmbientScope.Value = _previous;
+    public void Dispose()
+    {
+        AmbientScope.Value = _previous;
+        AmbientAgentIdentity.Value = _previousAgentIdentity;
+    }
 }
 
 internal sealed class GovernedChatClient : IChatClient

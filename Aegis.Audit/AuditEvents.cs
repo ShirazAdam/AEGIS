@@ -859,6 +859,8 @@ public sealed record McpEvent
     public string? RequestHash { get; }
     public string? ResponseHash { get; }
     public string? OutcomeCode { get; }
+    public string? AgentId { get; }
+    public string? ToolId { get; }
 
     public McpEvent(
         string serverId,
@@ -867,7 +869,9 @@ public sealed record McpEvent
         AuditEventPhase phase,
         string? requestHash = null,
         string? responseHash = null,
-        string? outcomeCode = null)
+        string? outcomeCode = null,
+        string? agentId = null,
+        string? toolId = null)
     {
         ServerId = AuditEventValidation.Required(serverId, nameof(serverId), 256);
         Method = AuditEventValidation.Required(method, nameof(method), 128);
@@ -876,6 +880,8 @@ public sealed record McpEvent
         RequestHash = AuditEventValidation.OptionalHash(requestHash, nameof(requestHash));
         ResponseHash = AuditEventValidation.OptionalHash(responseHash, nameof(responseHash));
         OutcomeCode = outcomeCode is null ? null : AuditEventValidation.Code(outcomeCode, nameof(outcomeCode));
+        AgentId = agentId is null ? null : AuditEventValidation.Required(agentId, nameof(agentId), 256);
+        ToolId = toolId is null ? null : AuditEventValidation.Required(toolId, nameof(toolId), 128);
     }
 
     public AuditEvent ToAuditEvent(
@@ -894,7 +900,11 @@ public sealed record McpEvent
             occurredAt ?? DateTimeOffset.UtcNow,
             Optional(
                 new Dictionary<string, string> { ["serverId"] = ServerId, ["method"] = Method },
-                ("requestHash", RequestHash), ("responseHash", ResponseHash), ("outcomeCode", OutcomeCode)));
+                ("requestHash", RequestHash),
+                ("responseHash", ResponseHash),
+                ("outcomeCode", OutcomeCode),
+                ("agentId", AgentId),
+                ("toolId", ToolId)));
 }
 
 public sealed record GovernedOperationEvent

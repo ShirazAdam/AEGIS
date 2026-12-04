@@ -1,4 +1,5 @@
 using Aegis.DataContext;
+using Aegis.Governance;
 
 namespace Aegis.Agents;
 
@@ -67,4 +68,10 @@ public interface IAegisAgent
 
 public interface IReasoningAgent : IAegisAgent
 {
+}
+
+public interface ICurrentAgentIdentityAccessor
+{
+    ValueTask<AgentIdentity?> GetCurrentAgentIdentityAsync(
+        CancellationToken cancellationToken = default);
 }

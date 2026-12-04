@@ -1,3 +1,4 @@
+using Aegis.Agents;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 
@@ -9,6 +10,7 @@ public static class AgentFrameworkServiceCollectionExtensions
     {
         ArgumentNullException.ThrowIfNull(services);
         services.TryAddSingleton<AgentFrameworkAgentFactory>();
+        services.TryAddSingleton<ICurrentAgentIdentityAccessor, AgentFrameworkCurrentAgentIdentityAccessor>();
         return services;
     }
 }
