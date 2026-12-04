@@ -488,6 +488,123 @@ public sealed record ModelEvent
                 ("outputTokens", OutputTokens?.ToString(System.Globalization.CultureInfo.InvariantCulture))));
 }
 
+public sealed record ModelRoutingEvent
+{
+    public Guid SelectionId { get; }
+    public string PolicyId { get; }
+    public string Outcome { get; }
+    public string ReasonCode { get; }
+    public int ConfiguredCandidateCount { get; }
+    public int EligibleCandidateCount { get; }
+    public int UnauthorisedCandidateCount { get; }
+    public int UnavailableProviderCount { get; }
+    public int UnadvertisedModelCount { get; }
+    public int PolicyRejectedCandidateCount { get; }
+    public string RankingOrder { get; }
+    public string? ProviderId { get; }
+    public string? ModelId { get; }
+    public string UnavailableCriteria { get; }
+
+    public ModelRoutingEvent(
+        Guid selectionId,
+        string policyId,
+        string outcome,
+        string reasonCode,
+        int configuredCandidateCount,
+        int eligibleCandidateCount,
+        int unauthorisedCandidateCount,
+        int unavailableProviderCount,
+        int unadvertisedModelCount,
+        int policyRejectedCandidateCount,
+        string rankingOrder,
+        string? providerId = null,
+        string? modelId = null,
+        string unavailableCriteria = "")
+    {
+        SelectionId = AuditEventValidation.Required(selectionId, nameof(selectionId));
+        PolicyId = AuditEventValidation.Code(policyId, nameof(policyId));
+        Outcome = AuditEventValidation.Code(outcome, nameof(outcome));
+        if (outcome is not ("Selected" or "NoEligibleRoute"))
+        {
+            throw new ArgumentOutOfRangeException(nameof(outcome));
+        }
+
+        ReasonCode = AuditEventValidation.Code(reasonCode, nameof(reasonCode));
+        if (configuredCandidateCount < 0 ||
+            eligibleCandidateCount < 0 ||
+            unauthorisedCandidateCount < 0 ||
+            unavailableProviderCount < 0 ||
+            unadvertisedModelCount < 0 ||
+            policyRejectedCandidateCount < 0 ||
+            eligibleCandidateCount +
+            unauthorisedCandidateCount +
+            unavailableProviderCount +
+            unadvertisedModelCount +
+            policyRejectedCandidateCount > configuredCandidateCount)
+        {
+            throw new ArgumentOutOfRangeException(nameof(configuredCandidateCount));
+        }
+
+        ConfiguredCandidateCount = configuredCandidateCount;
+        EligibleCandidateCount = eligibleCandidateCount;
+        UnauthorisedCandidateCount = unauthorisedCandidateCount;
+        UnavailableProviderCount = unavailableProviderCount;
+        UnadvertisedModelCount = unadvertisedModelCount;
+        PolicyRejectedCandidateCount = policyRejectedCandidateCount;
+        RankingOrder = AuditEventValidation.Required(rankingOrder, nameof(rankingOrder), 256);
+        ProviderId = providerId is null ? null : AuditEventValidation.Required(providerId, nameof(providerId), 64);
+        ModelId = modelId is null ? null : AuditEventValidation.Required(modelId, nameof(modelId), 191);
+        ArgumentNullException.ThrowIfNull(unavailableCriteria);
+        UnavailableCriteria = unavailableCriteria.Length == 0
+            ? string.Empty
+            : AuditEventValidation.Required(unavailableCriteria, nameof(unavailableCriteria), 256);
+        if ((outcome == "Selected") != (ProviderId is not null && ModelId is not null))
+        {
+            throw new ArgumentException("Selected outcomes require a provider and model; no-selection outcomes must omit them.");
+        }
+
+        if ((outcome == "Selected" && eligibleCandidateCount == 0) ||
+            (outcome == "NoEligibleRoute" && eligibleCandidateCount != 0))
+        {
+            throw new ArgumentException("Outcome and eligible-candidate count must agree.", nameof(eligibleCandidateCount));
+        }
+    }
+
+    public AuditEvent ToAuditEvent(
+        Guid tenantId,
+        Guid executionId,
+        string actorId,
+        DateTimeOffset? occurredAt = null) =>
+        AuditEvent.CreateUnpersisted(
+            Guid.NewGuid(),
+            tenantId,
+            executionId,
+            AuditEventKind.Model,
+            "ModelRoutingSelection",
+            actorId,
+            SelectionId,
+            AuditEventPhase.Observed,
+            occurredAt ?? DateTimeOffset.UtcNow,
+            Optional(
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["selectionId"] = SelectionId.ToString("D"),
+                    ["policyId"] = PolicyId,
+                    ["outcome"] = Outcome,
+                    ["reasonCode"] = ReasonCode,
+                    ["configuredCandidateCount"] = ConfiguredCandidateCount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    ["eligibleCandidateCount"] = EligibleCandidateCount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    ["unauthorisedCandidateCount"] = UnauthorisedCandidateCount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    ["unavailableProviderCount"] = UnavailableProviderCount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    ["unadvertisedModelCount"] = UnadvertisedModelCount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    ["policyRejectedCandidateCount"] = PolicyRejectedCandidateCount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    ["rankingOrder"] = RankingOrder
+                },
+                ("providerId", ProviderId),
+                ("modelId", ModelId),
+                ("unavailableCriteria", UnavailableCriteria.Length == 0 ? null : UnavailableCriteria)));
+}
+
 public sealed record ProviderExecutionEvent
 {
     public string ProviderId { get; }

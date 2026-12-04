@@ -127,3 +127,27 @@ The integration follows the official [Agent Framework agent](https://learn.micro
 Usage token counts are optional and non-negative. Costs are explicitly `Unknown`, `Estimated` or `Reported`; known amounts require an uppercase three-letter currency code. These events provide an auditable cost record, not a billing ledger or reconciliation with provider invoices. `AgentInvocationRequest.OperationId` is the provider idempotency key (generated when omitted). The in-process ledger rejects duplicate keys, retains up to 100,000 operation keys, and fails closed at capacity; it is not durable and cannot prevent duplicates after restart. A provider advertising idempotency support must still implement and honour that key for any provider-side guarantee. The framework does not retry an uncertain call; do not resubmit it with a new operation ID unless the provider outcome has been resolved.
 
 There are no concrete integrations for Microsoft Foundry, GitHub Copilot, Microsoft Copilot, AWS Bedrock, Claude Code, Gemini, OpenAI or Ollama. Those names are future adapter targets only. The provider-backed agent is a stateless single invocation; it does not restore Agent Framework sessions or dispatch through Orleans. Configure trusted identity/scope resolution, explicit policies, an audit store and provider adapters before enabling execution.
+
+## Intelligent model routing
+
+`Aegis.Models` defines `IModelRouter`, `RoutingPolicy`, `ModelCapability` and `ModelSelection`; `Aegis.Providers` supplies the governed router. Register operator-supplied capability profiles with `AddAegisModelRouting(...)`. A profile is considered only when its provider is registered and advertises the exact model ID. GPT-5, Claude, Gemini, Llama and Phi family values are configuration labels only; they do not represent connected providers, confirmed model IDs or preloaded capability facts.
+
+```csharp
+var profiles = new[]
+{
+    new ModelCapability("configured-provider", "configured-gpt5-id", ModelFamily.Gpt5),
+    new ModelCapability("configured-provider", "configured-claude-id", ModelFamily.Claude),
+    new ModelCapability("configured-provider", "configured-gemini-id", ModelFamily.Gemini),
+    new ModelCapability("configured-provider", "configured-llama-id", ModelFamily.Llama),
+    new ModelCapability("configured-provider", "configured-phi-id", ModelFamily.Phi)
+};
+services.AddAegisModelRouting(profiles);
+```
+
+These are placeholders for operator-supplied IDs; the sample deliberately supplies no model measurements. Register real provider adapters separately before selecting any profile.
+
+Profile values are nullable. Unknown cost, latency, context-window size, reasoning quality, tool support or code-generation quality remains unknown rather than being inferred. Quality values use an operator-supplied 0–100 scale, not a built-in benchmark. `EvidenceSource` and `EvidenceObservedAt` can identify the operator's supporting evidence. Cost quotes include an amount, uppercase currency and explicit pricing unit; the router never converts currencies or compares different units. Cost ranking requires a matching `ModelCostPreference`. A hard minimum context window, maximum latency, required tool support or maximum cost excludes profiles whose required value is unknown or fails the limit.
+
+The policy's `RankingOrder` must list all six criteria exactly once. It is a lexicographic priority order: cost and latency prefer lower values; context window, reasoning quality and code-generation quality prefer higher values; tool support prefers `true`. For each criterion, known comparable values rank ahead of unknown or incomparable values. Remaining ties are resolved by provider ID, then model ID, using ordinal ascending order. The router filters missing providers, unadvertised models, policy-ineligible profiles and unauthorised routes before ranking. Model authorisation is performed against the qualified `providerId/modelId` in the current authenticated execution scope. Each result, including no eligible route, is appended to the configured durable `IAuditEventStore` as a model-routing audit event; append failure prevents returning a selection.
+
+The router selects a route but does not execute it or connect to a model service. A caller can pass the selected provider and model IDs to `ProviderExecutionService`, which performs its normal scope and authorisation checks again before dispatch. No default capability profiles, prices, latency observations, quality scores, provider integrations or vendor benchmarks are supplied.
