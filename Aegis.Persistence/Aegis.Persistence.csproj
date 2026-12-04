@@ -1,0 +1,31 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <EmbeddedResource Include="Migrations\001_ExecutionGraph.sql" LogicalName="Aegis.Persistence.Migrations.001_ExecutionGraph.sql" />
+    <EmbeddedResource Include="Migrations\002_ExecutionAuditEvents.sql" LogicalName="Aegis.Persistence.Migrations.002_ExecutionAuditEvents.sql" />
+    <EmbeddedResource Include="Migrations\003_OrleansQuery.sql" LogicalName="Aegis.Persistence.Migrations.003_OrleansQuery.sql" />
+    <EmbeddedResource Include="Migrations\004_OrleansGrainStorage.sql" LogicalName="Aegis.Persistence.Migrations.004_OrleansGrainStorage.sql" />
+    <EmbeddedResource Include="Migrations\005_OrleansClustering.sql" LogicalName="Aegis.Persistence.Migrations.005_OrleansClustering.sql" />
+    <EmbeddedResource Include="Migrations\006_OrleansReminders.sql" LogicalName="Aegis.Persistence.Migrations.006_OrleansReminders.sql" />
+    <EmbeddedResource Include="Migrations\007_ProviderAuditEvents.sql" LogicalName="Aegis.Persistence.Migrations.007_ProviderAuditEvents.sql" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\Aegis.Core\Aegis.Core.csproj" />
+    <ProjectReference Include="..\Aegis.Abstractions\Aegis.Abstractions.csproj" />
+    <ProjectReference Include="..\Aegis.DataContext\Aegis.DataContext.csproj" />
+    <ProjectReference Include="..\Aegis.Audit\Aegis.Audit.csproj" />
+    <ProjectReference Include="..\Aegis.ExecutionGraph\Aegis.ExecutionGraph.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.SqlClient" Version="8.0.0" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+</Project>

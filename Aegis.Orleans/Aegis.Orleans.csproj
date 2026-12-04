@@ -1,0 +1,25 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <ItemGroup>
+    <ProjectReference Include="..\Aegis.Abstractions\Aegis.Abstractions.csproj" />
+    <ProjectReference Include="..\Aegis.Audit\Aegis.Audit.csproj" />
+    <ProjectReference Include="..\Aegis.DataContext\Aegis.DataContext.csproj" />
+    <ProjectReference Include="..\Aegis.ExecutionGraph\Aegis.ExecutionGraph.csproj" />
+    <ProjectReference Include="..\Aegis.Governance\Aegis.Governance.csproj" />
+    <ProjectReference Include="..\Aegis.Orchestration\Aegis.Orchestration.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Orleans.Clustering.AdoNet" Version="10.4.2" />
+    <PackageReference Include="Microsoft.Orleans.Persistence.AdoNet" Version="10.4.2" />
+    <PackageReference Include="Microsoft.Orleans.Reminders.AdoNet" Version="10.4.2" />
+    <PackageReference Include="Microsoft.Orleans.Server" Version="10.4.2" />
+  </ItemGroup>
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+
+</Project>
