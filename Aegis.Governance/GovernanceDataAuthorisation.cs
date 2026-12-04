@@ -1,4 +1,5 @@
 using Aegis.DataContext;
+using Aegis.Audit;
 
 namespace Aegis.Governance;
 
@@ -7,13 +8,16 @@ public sealed class GovernanceDataAuthorisation : IDataAuthorisation
     private readonly ICurrentExecutionScopeAccessor _executionScopeAccessor;
     private readonly IAuthorisationService _authorisationService;
     private readonly CapabilityGuard _capabilityGuard;
+    private readonly IAuditEventStore _auditEventStore;
 
     public GovernanceDataAuthorisation(
         ICurrentExecutionScopeAccessor executionScopeAccessor,
-        IAuthorisationService authorisationService)
+        IAuthorisationService authorisationService,
+        IAuditEventStore auditEventStore)
     {
         _executionScopeAccessor = executionScopeAccessor ?? throw new ArgumentNullException(nameof(executionScopeAccessor));
         _authorisationService = authorisationService ?? throw new ArgumentNullException(nameof(authorisationService));
+        _auditEventStore = auditEventStore ?? throw new ArgumentNullException(nameof(auditEventStore));
         _capabilityGuard = new CapabilityGuard(authorisationService);
     }
 
@@ -116,7 +120,7 @@ public sealed class GovernanceDataAuthorisation : IDataAuthorisation
             ? DataClassification.Public
             : classificationCeilings.Min();
 
-        return new DataAuthorisationDecision(
+        var result = new DataAuthorisationDecision(
             request.Scope,
             request.Operation,
             isAllowed,
@@ -124,6 +128,85 @@ public sealed class GovernanceDataAuthorisation : IDataAuthorisation
             allowedAssetIds,
             allowedFields,
             maximumClassification);
+        await AuditDataRequestAsync(request, scope, result, cancellationToken);
+        return result;
+    }
+
+    private async ValueTask AuditDataRequestAsync(
+        DataAuthorisationRequest request,
+        ExecutionScope scope,
+        DataAuthorisationDecision decision,
+        CancellationToken cancellationToken)
+    {
+        var anyResource = false;
+        foreach (var source in request.Sources)
+        {
+            anyResource = true;
+            await AppendDataAccessEventAsync(
+                request.Operation,
+                "DataSource",
+                DataSourceResourceId(source),
+                decision.AllowedSources.Contains(source),
+                scope,
+                cancellationToken);
+        }
+
+        foreach (var assetId in request.AssetIds)
+        {
+            anyResource = true;
+            await AppendDataAccessEventAsync(
+                request.Operation,
+                "DataAsset",
+                assetId.ToString("D"),
+                decision.AllowedAssetIds.Contains(assetId),
+                scope,
+                cancellationToken);
+        }
+
+        foreach (var field in request.Fields)
+        {
+            anyResource = true;
+            await AppendDataAccessEventAsync(
+                request.Operation,
+                "DataField",
+                $"{field.AssetId:D}/{field.FieldId:D}",
+                decision.AllowedFields.Contains(field),
+                scope,
+                cancellationToken);
+        }
+
+        if (!anyResource)
+        {
+            await AppendDataAccessEventAsync(
+                request.Operation,
+                "DataContextRequest",
+                request.Operation.ToString(),
+                decision.IsAllowed,
+                scope,
+                cancellationToken);
+        }
+    }
+
+    private ValueTask<AuditEvent> AppendDataAccessEventAsync(
+        DataAccessOperation operation,
+        string resourceKind,
+        string resourceId,
+        bool allowed,
+        ExecutionScope scope,
+        CancellationToken cancellationToken)
+    {
+        var operationId = Guid.NewGuid();
+        var auditEvent = new DataAccessEvent(
+            operation.ToString(),
+            resourceKind,
+            resourceId,
+            allowed,
+            allowed ? "Allowed" : "Denied",
+            operationId).ToAuditEvent(
+                scope.TenantId,
+                scope.ExecutionId,
+                scope.ActorId);
+        return _auditEventStore.AppendAsync(auditEvent, cancellationToken);
     }
 
     private static string DataSourceResourceId(DataSourceReference source) =>

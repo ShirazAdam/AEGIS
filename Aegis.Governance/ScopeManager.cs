@@ -57,8 +57,10 @@ public sealed class ScopeManager : IScopeManager
                 grant.MaximumAgentDelegationDepth)
             : null;
 
+        var executionId = Guid.NewGuid();
         return new ExecutionScope(
             Guid.NewGuid(),
+            executionId,
             parentScopeId: null,
             identity,
             isAuthenticated: true,
@@ -146,6 +148,7 @@ public sealed class ScopeManager : IScopeManager
 
         return new ExecutionScope(
             Guid.NewGuid(),
+            parent.ExecutionId,
             parent.Id,
             childIdentity,
             isAuthenticated: true,

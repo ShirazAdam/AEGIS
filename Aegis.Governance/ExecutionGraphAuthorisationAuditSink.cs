@@ -1,13 +1,20 @@
 using Aegis.ExecutionGraph;
+using Aegis.Audit;
 
 namespace Aegis.Governance;
 
 public sealed class ExecutionGraphAuthorisationAuditSink : IAuthorisationAuditSink
 {
     private readonly IExecutionGraph _executionGraph;
+    private readonly IAuditEventStore _auditEventStore;
 
-    public ExecutionGraphAuthorisationAuditSink(IExecutionGraph executionGraph) =>
+    public ExecutionGraphAuthorisationAuditSink(
+        IExecutionGraph executionGraph,
+        IAuditEventStore auditEventStore)
+    {
         _executionGraph = executionGraph ?? throw new ArgumentNullException(nameof(executionGraph));
+        _auditEventStore = auditEventStore ?? throw new ArgumentNullException(nameof(auditEventStore));
+    }
 
     public async ValueTask WriteAsync(
         AuthorisationDecision decision,
@@ -17,6 +24,22 @@ public sealed class ExecutionGraphAuthorisationAuditSink : IAuthorisationAuditSi
         cancellationToken.ThrowIfCancellationRequested();
 
         var request = decision.Request;
+        var governanceEvent = new GovernanceEvent(
+            decision.Id,
+            request.Scope.Id,
+            request.Scope.SubjectId,
+            request.Action,
+            request.Resource.Kind.ToString(),
+            request.Resource.Id,
+            decision.IsAllowed,
+            decision.ReasonCode,
+            decision.PolicyId).ToAuditEvent(
+                request.Scope.TenantId,
+                request.Scope.ExecutionId,
+                request.Scope.ActorId,
+                decision.EvaluatedAt);
+        await _auditEventStore.AppendAsync(governanceEvent, cancellationToken);
+
         var attributes = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["authorisationDecisionId"] = decision.Id.ToString("D"),

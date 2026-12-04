@@ -1,4 +1,7 @@
+using Aegis.Audit;
 using Aegis.ExecutionGraph;
+using Aegis.Governance;
+using Aegis.Observability;
 using Aegis.Persistence;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -19,6 +22,15 @@ if (args.Contains("--migrate-execution-graph", StringComparer.OrdinalIgnoreCase)
 builder.Services.AddSingleton<IExecutionGraph>(_ =>
     new SqlServerExecutionGraph(connectionString
         ?? throw new InvalidOperationException("Set ConnectionStrings:ExecutionGraph to enable graph storage.")));
+builder.Services.AddSingleton<IAuditEventStore>(_ =>
+    new InstrumentedAuditEventStore(new SqlServerAuditEventStore(connectionString
+        ?? throw new InvalidOperationException("Set ConnectionStrings:ExecutionGraph to enable audit storage."))));
+builder.Services.AddSingleton<IExecutionReplayService>(services =>
+    new ExecutionReplayService(services.GetRequiredService<IAuditEventStore>()));
+builder.Services.AddSingleton<IAuthorisationAuditSink>(services =>
+    new ExecutionGraphAuthorisationAuditSink(
+        services.GetRequiredService<IExecutionGraph>(),
+        services.GetRequiredService<IAuditEventStore>()));
 
 var app = builder.Build();
 

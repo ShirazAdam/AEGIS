@@ -7,8 +7,11 @@ namespace Aegis.Persistence;
 
 public sealed class SqlServerExecutionGraphMigrator
 {
-    private const string MigrationId = "001_ExecutionGraph";
-    private const string MigrationResourceName = "Aegis.Persistence.Migrations.001_ExecutionGraph.sql";
+    private static readonly Migration[] Migrations =
+    [
+        new("001_ExecutionGraph", "Aegis.Persistence.Migrations.001_ExecutionGraph.sql"),
+        new("002_ExecutionAuditEvents", "Aegis.Persistence.Migrations.002_ExecutionAuditEvents.sql")
+    ];
     private readonly string _connectionString;
 
     public SqlServerExecutionGraphMigrator(string connectionString)
@@ -68,33 +71,33 @@ public sealed class SqlServerExecutionGraphMigrator
             await historyCommand.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        await using (var existsCommand = new SqlCommand(
-            "SELECT CASE WHEN EXISTS (SELECT 1 FROM dbo.AegisSchemaMigrations WHERE MigrationId = @MigrationId) THEN 1 ELSE 0 END;",
-            connection,
-            transaction))
+        foreach (var migration in Migrations)
         {
-            existsCommand.Parameters.Add("@MigrationId", SqlDbType.NVarChar, 150).Value = MigrationId;
-            if (Convert.ToInt32(await existsCommand.ExecuteScalarAsync(cancellationToken)) != 0)
+            await using (var existsCommand = new SqlCommand(
+                "SELECT CASE WHEN EXISTS (SELECT 1 FROM dbo.AegisSchemaMigrations WHERE MigrationId = @MigrationId) THEN 1 ELSE 0 END;",
+                connection,
+                transaction))
             {
-                await transaction.CommitAsync(cancellationToken);
-                return;
+                existsCommand.Parameters.Add("@MigrationId", SqlDbType.NVarChar, 150).Value = migration.Id;
+                if (Convert.ToInt32(await existsCommand.ExecuteScalarAsync(cancellationToken)) != 0)
+                {
+                    continue;
+                }
             }
-        }
 
-        var migrationSql = await ReadMigrationAsync(cancellationToken);
-        foreach (var batch in Regex.Split(migrationSql, @"^\s*GO\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase)
-                     .Where(batch => !string.IsNullOrWhiteSpace(batch)))
-        {
-            await using var migrationCommand = new SqlCommand(batch, connection, transaction);
-            await migrationCommand.ExecuteNonQueryAsync(cancellationToken);
-        }
+            var migrationSql = await ReadMigrationAsync(migration.ResourceName, cancellationToken);
+            foreach (var batch in Regex.Split(migrationSql, @"^\s*GO\s*$", RegexOptions.Multiline | RegexOptions.IgnoreCase)
+                         .Where(batch => !string.IsNullOrWhiteSpace(batch)))
+            {
+                await using var migrationCommand = new SqlCommand(batch, connection, transaction);
+                await migrationCommand.ExecuteNonQueryAsync(cancellationToken);
+            }
 
-        await using (var recordCommand = new SqlCommand(
-            "INSERT INTO dbo.AegisSchemaMigrations (MigrationId, AppliedAt) VALUES (@MigrationId, @AppliedAt);",
-            connection,
-            transaction))
-        {
-            recordCommand.Parameters.Add("@MigrationId", SqlDbType.NVarChar, 150).Value = MigrationId;
+            await using var recordCommand = new SqlCommand(
+                "INSERT INTO dbo.AegisSchemaMigrations (MigrationId, AppliedAt) VALUES (@MigrationId, @AppliedAt);",
+                connection,
+                transaction);
+            recordCommand.Parameters.Add("@MigrationId", SqlDbType.NVarChar, 150).Value = migration.Id;
             recordCommand.Parameters.Add("@AppliedAt", SqlDbType.DateTimeOffset).Value = DateTimeOffset.UtcNow;
             await recordCommand.ExecuteNonQueryAsync(cancellationToken);
         }
@@ -102,11 +105,15 @@ public sealed class SqlServerExecutionGraphMigrator
         await transaction.CommitAsync(cancellationToken);
     }
 
-    private static async Task<string> ReadMigrationAsync(CancellationToken cancellationToken)
+    private static async Task<string> ReadMigrationAsync(
+        string resourceName,
+        CancellationToken cancellationToken)
     {
-        await using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(MigrationResourceName)
-            ?? throw new InvalidOperationException($"Embedded migration '{MigrationResourceName}' was not found.");
+        await using var stream = Assembly.GetExecutingAssembly().GetManifestResourceStream(resourceName)
+            ?? throw new InvalidOperationException($"Embedded migration '{resourceName}' was not found.");
         using var reader = new StreamReader(stream);
         return await reader.ReadToEndAsync(cancellationToken);
     }
+
+    private sealed record Migration(string Id, string ResourceName);
 }

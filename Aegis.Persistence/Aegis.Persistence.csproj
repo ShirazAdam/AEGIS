@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="Migrations\001_ExecutionGraph.sql" LogicalName="Aegis.Persistence.Migrations.001_ExecutionGraph.sql" />
+    <EmbeddedResource Include="Migrations\002_ExecutionAuditEvents.sql" LogicalName="Aegis.Persistence.Migrations.002_ExecutionAuditEvents.sql" />
   </ItemGroup>
 
   <ItemGroup>

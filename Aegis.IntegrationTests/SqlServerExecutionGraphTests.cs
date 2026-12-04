@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Aegis.Audit;
 using Aegis.ExecutionGraph;
 using Aegis.Persistence;
 using Microsoft.Data.SqlClient;
@@ -30,6 +31,112 @@ public sealed class SqlServerExecutionGraphTests
         Assert.NotNull(persistedNode);
         Assert.Equal("process restart goal", persistedNode!.Name);
         Assert.Equal((1, 1), await ReadAuditAndOutboxCountsAsync(connectionString, tenantId));
+    }
+
+    [SqlServerFact]
+    public async Task ExecutionAuditEventsSurviveAProcessRestart()
+    {
+        var (connectionString, _) = await CreateGraphAsync();
+        var tenantId = Guid.NewGuid();
+        var executionId = Guid.NewGuid();
+        var decisionId = Guid.NewGuid();
+
+        await RunAuditProcessRestartHelperAsync(
+            connectionString,
+            "write",
+            tenantId,
+            executionId,
+            decisionId);
+        await RunAuditProcessRestartHelperAsync(
+            connectionString,
+            "read",
+            tenantId,
+            executionId,
+            decisionId);
+    }
+
+    [AuditProcessRestartFact]
+    public async Task AuditProcessRestartHelper()
+    {
+        var connectionString = Environment.GetEnvironmentVariable(ConnectionStringVariable)!;
+        var mode = Environment.GetEnvironmentVariable("AEGIS_AUDIT_PROCESS_RESTART_MODE");
+        var tenantId = Guid.Parse(Environment.GetEnvironmentVariable("AEGIS_AUDIT_PROCESS_RESTART_TENANT")!);
+        var executionId = Guid.Parse(Environment.GetEnvironmentVariable("AEGIS_AUDIT_PROCESS_RESTART_EXECUTION")!);
+        var decisionId = Guid.Parse(Environment.GetEnvironmentVariable("AEGIS_AUDIT_PROCESS_RESTART_DECISION")!);
+        var store = new SqlServerAuditEventStore(connectionString);
+        await new SqlServerExecutionGraph(connectionString).MigrateAsync();
+
+        if (mode == "write")
+        {
+            await store.AppendAsync(CreateProcessAuditEvent(tenantId, executionId, decisionId));
+            return;
+        }
+
+        var replay = await new ExecutionReplayService(store).ReplayAsync(tenantId, executionId);
+        Assert.True(replay.IntegrityVerified);
+        Assert.Single(replay.Events);
+        Assert.Equal(decisionId, replay.Events[0].EventId);
+    }
+
+    [SqlServerFact]
+    public async Task ConcurrentAuditWritesHaveOneContiguousHashChain()
+    {
+        var (connectionString, _) = await CreateGraphAsync();
+        var tenantId = Guid.NewGuid();
+        var executionId = Guid.NewGuid();
+        var store = new SqlServerAuditEventStore(connectionString);
+        var writes = Enumerable.Range(0, 20)
+            .Select(_ => store.AppendAsync(new DecisionEvent(
+                Guid.NewGuid(),
+                "Approved").ToAuditEvent(tenantId, executionId, "agent-a")).AsTask())
+            .ToArray();
+
+        await Task.WhenAll(writes);
+        var events = await store.GetExecutionEventsAsync(tenantId, executionId);
+        Assert.Equal(20, events.Count);
+        Assert.Equal(Enumerable.Range(1, 20).Select(value => (long)value), events.Select(item => item.SequenceNumber));
+        var replay = await new ExecutionReplayService(store).ReplayAsync(tenantId, executionId);
+        Assert.True(replay.IntegrityVerified);
+    }
+
+    [SqlServerFact]
+    public async Task FailedAuditInsertCanBeRetriedWithoutASequenceGap()
+    {
+        var (connectionString, _) = await CreateGraphAsync();
+        var tenantId = Guid.NewGuid();
+        var executionId = Guid.NewGuid();
+        var decisionId = Guid.NewGuid();
+        var store = new SqlServerAuditEventStore(connectionString);
+        var auditEvent = CreateProcessAuditEvent(tenantId, executionId, decisionId);
+        var triggerName = $"TR_AegisRejectAudit_{Guid.NewGuid():N}";
+        var sqlTriggerName = $"dbo.{triggerName}";
+        var createTrigger = $"""
+            CREATE TRIGGER {sqlTriggerName}
+            ON dbo.ExecutionAuditEvents
+            AFTER INSERT
+            AS
+            BEGIN
+                SET NOCOUNT ON;
+                IF EXISTS (SELECT 1 FROM inserted WHERE EventId = '{decisionId:D}')
+                    ;THROW 51020, 'Injected audit insert failure.', 1;
+            END;
+            """;
+
+        try
+        {
+            await ExecuteSqlAsync(connectionString, createTrigger);
+            await Assert.ThrowsAsync<SqlException>(async () => await store.AppendAsync(auditEvent));
+        }
+        finally
+        {
+            await ExecuteSqlAsync(connectionString, $"DROP TRIGGER IF EXISTS {sqlTriggerName};");
+        }
+
+        var persisted = await store.AppendAsync(auditEvent);
+        Assert.Equal(1, persisted.SequenceNumber);
+        var replay = await new ExecutionReplayService(store).ReplayAsync(tenantId, executionId);
+        Assert.True(replay.IntegrityVerified);
+        Assert.Single(replay.Events);
     }
 
     [ProcessRestartFact]
@@ -227,6 +334,69 @@ public sealed class SqlServerExecutionGraphTests
         Assert.True(process.ExitCode == 0, $"Restart helper failed ({mode}).{Environment.NewLine}{output}{Environment.NewLine}{error}");
     }
 
+    private static async Task RunAuditProcessRestartHelperAsync(
+        string connectionString,
+        string mode,
+        Guid tenantId,
+        Guid executionId,
+        Guid decisionId)
+    {
+        var solutionRoot = FindSolutionRoot();
+        var startInfo = new ProcessStartInfo("dotnet")
+        {
+            WorkingDirectory = solutionRoot,
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        startInfo.ArgumentList.Add("test");
+        startInfo.ArgumentList.Add(Path.Combine(
+            solutionRoot,
+            "Aegis.IntegrationTests",
+            "Aegis.IntegrationTests.csproj"));
+        startInfo.ArgumentList.Add("--no-build");
+        startInfo.ArgumentList.Add("--no-restore");
+        startInfo.ArgumentList.Add("--nologo");
+        startInfo.ArgumentList.Add("--filter");
+        startInfo.ArgumentList.Add("FullyQualifiedName~Aegis.IntegrationTests.SqlServerExecutionGraphTests.AuditProcessRestartHelper");
+        startInfo.Environment[ConnectionStringVariable] = connectionString;
+        startInfo.Environment["AEGIS_AUDIT_PROCESS_RESTART_MODE"] = mode;
+        startInfo.Environment["AEGIS_AUDIT_PROCESS_RESTART_TENANT"] = tenantId.ToString("D");
+        startInfo.Environment["AEGIS_AUDIT_PROCESS_RESTART_EXECUTION"] = executionId.ToString("D");
+        startInfo.Environment["AEGIS_AUDIT_PROCESS_RESTART_DECISION"] = decisionId.ToString("D");
+
+        using var process = Process.Start(startInfo)
+            ?? throw new InvalidOperationException("Could not start the audit process-restart integration helper.");
+        var standardOutput = process.StandardOutput.ReadToEndAsync();
+        var standardError = process.StandardError.ReadToEndAsync();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(2));
+        try
+        {
+            await process.WaitForExitAsync(timeout.Token);
+        }
+        catch (OperationCanceledException)
+        {
+            process.Kill(entireProcessTree: true);
+            throw;
+        }
+
+        var output = await standardOutput;
+        var error = await standardError;
+        Assert.True(process.ExitCode == 0, $"Audit restart helper failed ({mode}).{Environment.NewLine}{output}{Environment.NewLine}{error}");
+    }
+
+    private static AuditEvent CreateProcessAuditEvent(Guid tenantId, Guid executionId, Guid decisionId) =>
+        new GovernanceEvent(
+            decisionId,
+            Guid.NewGuid(),
+            "restart-test-subject",
+            "audit.replay",
+            "Execution",
+            executionId.ToString("D"),
+            true,
+            "RestartTest")
+            .ToAuditEvent(tenantId, executionId, "restart-test-actor", DateTimeOffset.UnixEpoch);
+
     private static string FindSolutionRoot()
     {
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
@@ -308,6 +478,18 @@ public sealed class ProcessRestartFactAttribute : FactAttribute
                 Environment.GetEnvironmentVariable("AEGIS_GRAPH_PROCESS_RESTART_MODE")))
         {
             Skip = "This helper is invoked by the SQL Server process-restart integration test.";
+        }
+    }
+}
+
+public sealed class AuditProcessRestartFactAttribute : FactAttribute
+{
+    public AuditProcessRestartFactAttribute()
+    {
+        if (string.IsNullOrWhiteSpace(
+                Environment.GetEnvironmentVariable("AEGIS_AUDIT_PROCESS_RESTART_MODE")))
+        {
+            Skip = "This helper is invoked by the SQL Server audit process-restart integration test.";
         }
     }
 }

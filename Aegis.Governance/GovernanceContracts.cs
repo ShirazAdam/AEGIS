@@ -341,6 +341,7 @@ public sealed record ExecutionScopeGrant
 public sealed class ExecutionScope
 {
     public Guid Id { get; }
+    public Guid ExecutionId { get; }
     public Guid? ParentScopeId { get; }
     public Guid TenantId { get; }
     public string SubjectId { get; }
@@ -357,6 +358,7 @@ public sealed class ExecutionScope
 
     internal ExecutionScope(
         Guid id,
+        Guid executionId,
         Guid? parentScopeId,
         ExecutionIdentity identity,
         bool isAuthenticated,
@@ -368,7 +370,13 @@ public sealed class ExecutionScope
         int maximumAgentDelegationDepth,
         DataClassification maximumDataClassification)
     {
+        if (id == Guid.Empty || executionId == Guid.Empty || parentScopeId == Guid.Empty)
+        {
+            throw new ArgumentException("Scope and execution identifiers must not be empty.");
+        }
+
         Id = id;
+        ExecutionId = executionId;
         ParentScopeId = parentScopeId;
         TenantId = identity.TenantId;
         SubjectId = identity.SubjectId;
@@ -384,9 +392,12 @@ public sealed class ExecutionScope
         MaximumDataClassification = maximumDataClassification;
     }
 
-    internal static ExecutionScope Denied(Guid tenantId, string subjectId) =>
-        new(
+    internal static ExecutionScope Denied(Guid tenantId, string subjectId)
+    {
+        var executionId = Guid.NewGuid();
+        return new ExecutionScope(
             Guid.NewGuid(),
+            executionId,
             null,
             new ExecutionIdentityPlaceholder(tenantId, subjectId).Identity,
             isAuthenticated: false,
@@ -397,6 +408,7 @@ public sealed class ExecutionScope
             agentBoundary: null,
             maximumAgentDelegationDepth: 0,
             DataClassification.Public);
+    }
 
     public bool Contains(GovernanceResource resource) =>
         TenantId == resource.TenantId &&

@@ -1,3 +1,4 @@
+using Aegis.Audit;
 using Aegis.DataContext;
 using Aegis.DataDiscovery;
 using Aegis.ExecutionGraph;
@@ -84,7 +85,7 @@ public sealed class GovernancePlaneTests
         await graph.AddNodeAsync(invocation);
         var service = new AuthorisationService(
             AllowPolicyEngine(GovernanceActions.InvokeTool, GovernanceResourceKind.Tool),
-            new ExecutionGraphAuthorisationAuditSink(graph));
+            new ExecutionGraphAuthorisationAuditSink(graph, new InMemoryAuditEventStore()));
         var toolAuthorisation = new OperationAuthorisation(service);
 
         var allowed = await toolAuthorisation.AuthoriseAsync(scope, toolId, invocation.Id);
@@ -152,8 +153,10 @@ public sealed class GovernancePlaneTests
                         "OperationAllowed")
                 ])));
         var graph = new InMemoryExecutionGraph();
+        var operationAuditStore = new InMemoryAuditEventStore();
         var executor = new GovernedOperationExecutor(
-            new AuthorisationService(engine, new ExecutionGraphAuthorisationAuditSink(graph)));
+            new AuthorisationService(engine, new ExecutionGraphAuthorisationAuditSink(graph, new InMemoryAuditEventStore())),
+            operationAuditStore);
         var calls = 0;
         ValueTask<string> Invoke(CancellationToken _) { calls++; return ValueTask.FromResult("invoked"); }
 
@@ -171,6 +174,11 @@ public sealed class GovernancePlaneTests
 
         Assert.Equal(5, calls);
         Assert.Equal(6, (await graph.GetNodesAsync(tenantId, ExecutionNodeType.PolicyDecision)).Count);
+        var replay = await new ExecutionReplayService(operationAuditStore)
+            .ReplayAsync(scope.TenantId, scope.ExecutionId);
+        Assert.True(replay.IntegrityVerified);
+        Assert.Equal(5, replay.Operations.Count);
+        Assert.All(replay.Operations, operation => Assert.True(operation.IsComplete));
     }
 
     [Fact]
@@ -180,7 +188,8 @@ public sealed class GovernancePlaneTests
         var graph = new InMemoryExecutionGraph();
         var executor = new GovernedOperationExecutor(
             new AuthorisationService(AllowPolicyEngine(GovernanceActions.InvokeTool, GovernanceResourceKind.Tool),
-                new ExecutionGraphAuthorisationAuditSink(graph)));
+                new ExecutionGraphAuthorisationAuditSink(graph, new InMemoryAuditEventStore())),
+            new InMemoryAuditEventStore());
         var invoked = false;
 
         await Assert.ThrowsAsync<ArgumentException>(async () =>
@@ -209,7 +218,8 @@ public sealed class GovernancePlaneTests
         var executor = new GovernedOperationExecutor(
             new AuthorisationService(
                 AllowPolicyEngine(GovernanceActions.InvokeTool, GovernanceResourceKind.Tool),
-                new ExecutionGraphAuthorisationAuditSink(graph)));
+                new ExecutionGraphAuthorisationAuditSink(graph, new InMemoryAuditEventStore())),
+            new InMemoryAuditEventStore());
         var invoked = false;
 
         var denied = await Assert.ThrowsAsync<AuthorisationDeniedException>(async () =>
@@ -235,7 +245,7 @@ public sealed class GovernancePlaneTests
         var service = new AuthorisationService(
             AllowPolicyEngine(GovernanceActions.InvokeTool, GovernanceResourceKind.Tool),
             new FailingAuditSink());
-        var executor = new GovernedOperationExecutor(service);
+        var executor = new GovernedOperationExecutor(service, new InMemoryAuditEventStore());
         var invoked = false;
 
         await Assert.ThrowsAsync<AuthorisationAuditException>(async () =>
@@ -249,6 +259,59 @@ public sealed class GovernancePlaneTests
     }
 
     [Fact]
+    public async Task OperationAuditFailureBlocksTheGovernedDelegate()
+    {
+        var scope = await ResolveScopeAsync(new ExecutionScopeGrant(
+            Identity(),
+            permissions: [Permission(GovernanceActions.InvokeTool, GovernanceResourceKind.Tool)],
+            resourceBoundaries: [Boundary(GovernanceResourceKind.Tool, "tool-a")]));
+        var graph = new InMemoryExecutionGraph();
+        var service = new AuthorisationService(
+            AllowPolicyEngine(GovernanceActions.InvokeTool, GovernanceResourceKind.Tool),
+            new ExecutionGraphAuthorisationAuditSink(graph, new InMemoryAuditEventStore()));
+        var executor = new GovernedOperationExecutor(service, new FailingAuditEventStore());
+        var invoked = false;
+
+        await Assert.ThrowsAsync<IOException>(async () =>
+            await executor.ExecuteToolAsync(scope, "tool-a", _ =>
+            {
+                invoked = true;
+                return ValueTask.FromResult(true);
+            }));
+
+        Assert.False(invoked);
+    }
+
+    [Fact]
+    public async Task TerminalAuditFailureIsSurfacedAfterTheDelegateHasRun()
+    {
+        var scope = await ResolveScopeAsync(new ExecutionScopeGrant(
+            Identity(),
+            permissions: [Permission(GovernanceActions.InvokeTool, GovernanceResourceKind.Tool)],
+            resourceBoundaries: [Boundary(GovernanceResourceKind.Tool, "tool-a")]));
+        var graph = new InMemoryExecutionGraph();
+        var eventStore = new FailingCompletionAuditEventStore();
+        var service = new AuthorisationService(
+            AllowPolicyEngine(GovernanceActions.InvokeTool, GovernanceResourceKind.Tool),
+            new ExecutionGraphAuthorisationAuditSink(graph, new InMemoryAuditEventStore()));
+        var executor = new GovernedOperationExecutor(service, eventStore);
+        var invoked = false;
+
+        await Assert.ThrowsAsync<IOException>(async () =>
+            await executor.ExecuteToolAsync(scope, "tool-a", _ =>
+            {
+                invoked = true;
+                return ValueTask.FromResult(true);
+            }));
+
+        Assert.True(invoked);
+        var events = await eventStore.GetExecutionEventsAsync(scope.TenantId, scope.ExecutionId);
+        Assert.Equal(
+            [AuditEventPhase.Started, AuditEventPhase.Failed],
+            events.Select(auditEvent => auditEvent.Phase));
+    }
+
+    [Fact]
     public async Task PolicyEngineFailureIsDeniedAndAuditedWithoutInvokingOperation()
     {
         var tenantId = Guid.NewGuid();
@@ -258,7 +321,8 @@ public sealed class GovernancePlaneTests
             resourceBoundaries: [Boundary(GovernanceResourceKind.Tool, "tool-a")]));
         var graph = new InMemoryExecutionGraph();
         var executor = new GovernedOperationExecutor(
-            new AuthorisationService(new FailingPolicyEngine(), new ExecutionGraphAuthorisationAuditSink(graph)));
+            new AuthorisationService(new FailingPolicyEngine(), new ExecutionGraphAuthorisationAuditSink(graph, new InMemoryAuditEventStore())),
+            new InMemoryAuditEventStore());
         var invoked = false;
 
         var exception = await Assert.ThrowsAsync<AuthorisationDeniedException>(async () =>
@@ -339,6 +403,7 @@ public sealed class GovernancePlaneTests
                     Boundary(GovernanceResourceKind.DataField, $"{assetId:D}/{publicField.Id:D}")
                 ],
                 maximumDataClassification: DataClassification.Internal));
+        Assert.Equal(parentScope.ExecutionId, delegatedScope.ExecutionId);
         var graph = new InMemoryExecutionGraph();
         var engine = new StaticPolicyEngine(
             [],
@@ -363,7 +428,8 @@ public sealed class GovernancePlaneTests
             ]);
         var dataAuthorisation = new GovernanceDataAuthorisation(
             new FixedExecutionScopeAccessor(delegatedScope),
-            new AuthorisationService(engine, new ExecutionGraphAuthorisationAuditSink(graph)));
+            new AuthorisationService(engine, new ExecutionGraphAuthorisationAuditSink(graph, new InMemoryAuditEventStore())),
+            new InMemoryAuditEventStore());
         var catalogue = new InMemoryDataCatalogue();
         await catalogue.UpsertAsync(
             new DataAccessScope(tenantId, subjectId),
@@ -395,11 +461,13 @@ public sealed class GovernancePlaneTests
             permissions: [Permission(GovernanceActions.DiscoverData, GovernanceResourceKind.DataSource)],
             resourceBoundaries: [Boundary(GovernanceResourceKind.DataSource, sourceResourceId)]));
         var graph = new InMemoryExecutionGraph();
+        var dataAuditStore = new InMemoryAuditEventStore();
         var dataAuthorisation = new GovernanceDataAuthorisation(
             new FixedExecutionScopeAccessor(scope),
             new AuthorisationService(
                 AllowPolicyEngine(GovernanceActions.DiscoverData, GovernanceResourceKind.DataSource),
-                new ExecutionGraphAuthorisationAuditSink(graph)));
+                new ExecutionGraphAuthorisationAuditSink(graph, new InMemoryAuditEventStore())),
+            dataAuditStore);
 
         var decision = await dataAuthorisation.AuthoriseAsync(new DataAuthorisationRequest(
             new DataAccessScope(tenantId, subjectId),
@@ -408,6 +476,11 @@ public sealed class GovernancePlaneTests
 
         Assert.True(decision.IsAllowed);
         Assert.Contains(source, decision.AllowedSources);
+        var accessEvent = Assert.Single(await dataAuditStore.GetExecutionEventsAsync(
+            tenantId,
+            scope.ExecutionId));
+        Assert.Equal(AuditEventKind.DataAccess, accessEvent.Kind);
+        Assert.Equal("True", accessEvent.Attributes["allowed"]);
         var audit = Assert.Single(await graph.GetNodesAsync(tenantId, ExecutionNodeType.PolicyDecision));
         Assert.Equal(GovernanceActions.DiscoverData, audit.Attributes["action"]);
     }
@@ -556,6 +629,38 @@ public sealed class GovernancePlaneTests
             AuthorisationDecision decision,
             CancellationToken cancellationToken = default) =>
             ValueTask.FromException(new IOException("Audit storage is unavailable."));
+    }
+
+    private sealed class FailingAuditEventStore : IAuditEventStore
+    {
+        public ValueTask<AuditEvent> AppendAsync(
+            AuditEvent auditEvent,
+            CancellationToken cancellationToken = default) =>
+            ValueTask.FromException<AuditEvent>(new IOException("Audit storage is unavailable."));
+
+        public ValueTask<IReadOnlyList<AuditEvent>> GetExecutionEventsAsync(
+            Guid tenantId,
+            Guid executionId,
+            CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult<IReadOnlyList<AuditEvent>>(Array.Empty<AuditEvent>());
+    }
+
+    private sealed class FailingCompletionAuditEventStore : IAuditEventStore
+    {
+        private readonly InMemoryAuditEventStore _innerStore = new();
+
+        public ValueTask<AuditEvent> AppendAsync(
+            AuditEvent auditEvent,
+            CancellationToken cancellationToken = default) =>
+            auditEvent.Phase == AuditEventPhase.Completed
+                ? ValueTask.FromException<AuditEvent>(new IOException("Completion audit storage is unavailable."))
+                : _innerStore.AppendAsync(auditEvent, cancellationToken);
+
+        public ValueTask<IReadOnlyList<AuditEvent>> GetExecutionEventsAsync(
+            Guid tenantId,
+            Guid executionId,
+            CancellationToken cancellationToken = default) =>
+            _innerStore.GetExecutionEventsAsync(tenantId, executionId, cancellationToken);
     }
 
     private sealed class FailingPolicyEngine : IPolicyEngine
