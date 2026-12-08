@@ -1,12 +1,18 @@
 using Aegis.Audit;
+using Aegis.Agents;
+using Aegis.Api;
 using Aegis.ExecutionGraph;
 using Aegis.Governance;
 using Aegis.Mcp;
 using Aegis.Observability;
 using Aegis.Orleans;
+using Aegis.Orchestration;
 using Aegis.Persistence;
 using Aegis.Providers;
+using Aegis.Tools;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.IdentityModel.Tokens;
 using Orleans.Configuration;
 using Orleans.Hosting;
 
@@ -28,6 +34,58 @@ if (args.Contains("--migrate-execution-graph", StringComparer.OrdinalIgnoreCase)
     return;
 }
 
+var authority = builder.Configuration["Aegis:Authentication:Authority"];
+var audience = builder.Configuration["Aegis:Authentication:Audience"];
+var oidcConfigured = !string.IsNullOrWhiteSpace(authority) && !string.IsNullOrWhiteSpace(audience);
+builder.Services
+    .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        options.MapInboundClaims = false;
+        if (!oidcConfigured)
+        {
+            options.Events = new JwtBearerEvents
+            {
+                OnMessageReceived = context =>
+                {
+                    if (context.Request.Headers.Authorization.Count > 0)
+                    {
+                        context.Fail("OIDC authority and audience are not configured.");
+                    }
+
+                    return Task.CompletedTask;
+                }
+            };
+            return;
+        }
+
+        options.Authority = authority;
+        options.Audience = audience;
+        options.RequireHttpsMetadata = !builder.Environment.IsDevelopment();
+        options.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidateIssuer = true,
+            ValidateAudience = true,
+            ValidateIssuerSigningKey = true,
+            NameClaimType = "sub"
+        };
+    });
+builder.Services.AddAuthorization();
+builder.Services.AddHttpContextAccessor();
+builder.Services.AddSingleton<ExecutionIdentityAccessor>();
+builder.Services.AddSingleton<ITrustedExecutionIdentityAccessor>(services =>
+    services.GetRequiredService<ExecutionIdentityAccessor>());
+builder.Services.AddSingleton<ConfiguredExecutionGrants>();
+builder.Services.AddSingleton<IExecutionScopeGrantResolver>(services =>
+    services.GetRequiredService<ConfiguredExecutionGrants>());
+builder.Services.AddSingleton<IPolicyEngine>(services =>
+    services.GetRequiredService<ConfiguredExecutionGrants>());
+builder.Services.AddSingleton<IScopeManager, ScopeManager>();
+builder.Services.AddSingleton<ProviderAgentDelegation>();
+builder.Services.AddSingleton<ExecutionScopeContext>();
+builder.Services.AddSingleton<ExecutionScopeTicketService>();
+builder.Services.AddSingleton<ICurrentExecutionScopeAccessor, RequestCurrentExecutionScopeAccessor>();
+
 builder.Services.AddSingleton<IExecutionGraph>(_ =>
     new SqlServerExecutionGraph(connectionString
         ?? throw new InvalidOperationException("Set ConnectionStrings:ExecutionGraph to enable graph storage.")));
@@ -40,12 +98,6 @@ builder.Services.AddSingleton<IAuthorisationAuditSink>(services =>
     new ExecutionGraphAuthorisationAuditSink(
         services.GetRequiredService<IExecutionGraph>(),
         services.GetRequiredService<IAuditEventStore>()));
-builder.Services.TryAddSingleton<ICurrentExecutionScopeAccessor, MissingExecutionScopeAccessor>();
-builder.Services.TryAddSingleton<IPolicyEngine>(_ =>
-    new StaticPolicyEngine(
-        Array.Empty<CapabilityDefinition>(),
-        Array.Empty<GovernanceRole>(),
-        Array.Empty<GovernancePolicy>()));
 builder.Services.TryAddSingleton<IAuthorisationService>(services =>
     new AuthorisationService(
         services.GetRequiredService<IPolicyEngine>(),
@@ -55,6 +107,29 @@ builder.Services.TryAddSingleton<IGovernedOperationExecutor>(services =>
         services.GetRequiredService<IAuthorisationService>(),
         services.GetRequiredService<IAuditEventStore>()));
 builder.Services.TryAddSingleton<IRuntimeOperationAuthorizer, GovernedRuntimeOperationAuthorizer>();
+
+if (!string.IsNullOrWhiteSpace(connectionString))
+{
+    builder.Services.AddSingleton<IGoalWorkStore>(_ => new SqlServerGoalWorkStore(connectionString));
+    builder.Services.AddSingleton<GoalSubmissionService>();
+}
+
+var modelProviderSection = builder.Configuration.GetSection("Aegis:ModelProvider");
+if (modelProviderSection.Exists())
+{
+    builder.Services.Configure<OpenAiCompatibleProviderOptions>(modelProviderSection);
+    builder.Services.AddHttpClient<OpenAiCompatibleProvider>()
+        .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+    builder.Services.AddSingleton<IExecutionProvider>(services =>
+        services.GetRequiredService<OpenAiCompatibleProvider>());
+}
+
+var goalWorkerEnabled = builder.Configuration.GetValue<bool>("Aegis:GoalWorker:Enabled");
+if (goalWorkerEnabled)
+{
+    throw new InvalidOperationException(
+        "Goal dispatch is not enabled: agent scope delegation and end-to-end recovery remain unverified.");
+}
 
 if (!string.IsNullOrWhiteSpace(connectionString))
 {
@@ -85,6 +160,11 @@ if (!string.IsNullOrWhiteSpace(connectionString))
 
 var app = builder.Build();
 
+app.UseAuthentication();
+app.UseAuthorization();
 app.MapGet("/", () => "Hello World!");
-
 app.Run();
+
+public partial class Program
+{
+}

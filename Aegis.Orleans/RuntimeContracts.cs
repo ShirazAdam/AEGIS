@@ -15,7 +15,8 @@ public enum RuntimeEntityKind
     DataAsset,
     Policy,
     ExecutionGraph,
-    Audit
+    Audit,
+    GoalDispatch
 }
 
 public enum RuntimeEntityStatus
@@ -157,6 +158,15 @@ public interface IRuntimeEntityGrain : IGrainWithStringKey
 
 public interface IGoalGrain : IRuntimeEntityGrain
 {
+}
+
+public interface IGoalDispatchGrain : IGrainWithStringKey
+{
+    Task RecordClaimedWorkAsync(
+        Guid tenantId,
+        Guid executionId,
+        Guid workId,
+        Guid leaseToken);
 }
 
 public interface ITaskGrain : IRuntimeEntityGrain

@@ -143,6 +143,12 @@ public sealed class ProviderExecutionException : Exception
     }
 }
 
+public sealed class ProviderAgentDelegation(IScopeManager scopeManager)
+{
+    internal IScopeManager ScopeManager { get; } =
+        scopeManager ?? throw new ArgumentNullException(nameof(scopeManager));
+}
+
 public sealed class ProviderExecutionService
 {
     private const int MaximumRetainedOperations = 100_000;
@@ -153,19 +159,22 @@ public sealed class ProviderExecutionService
     private readonly IGovernedOperationExecutor _operationExecutor;
     private readonly IAuditEventStore _auditEventStore;
     private readonly IDataContextProvider? _dataContextProvider;
+    private readonly IScopeManager? _scopeManager;
 
     public ProviderExecutionService(
         ProviderRegistry registry,
         ICurrentExecutionScopeAccessor scopeAccessor,
         IGovernedOperationExecutor operationExecutor,
         IAuditEventStore auditEventStore,
-        IDataContextProvider? dataContextProvider = null)
+        IDataContextProvider? dataContextProvider = null,
+        ProviderAgentDelegation? delegation = null)
     {
         _registry = registry ?? throw new ArgumentNullException(nameof(registry));
         _scopeAccessor = scopeAccessor ?? throw new ArgumentNullException(nameof(scopeAccessor));
         _operationExecutor = operationExecutor ?? throw new ArgumentNullException(nameof(operationExecutor));
         _auditEventStore = auditEventStore ?? throw new ArgumentNullException(nameof(auditEventStore));
         _dataContextProvider = dataContextProvider;
+        _scopeManager = delegation?.ScopeManager;
     }
 
     public async ValueTask<ProviderExecutionResponse> ExecuteAsync(
@@ -207,7 +216,24 @@ public sealed class ProviderExecutionService
                 agentId,
                 async agentToken =>
                 {
-                    var context = await CreateContextAsync(invocation.ContextRequest, scope, agentToken);
+                    if (_scopeManager is not null && invocation.ContextRequest is not null)
+                    {
+                        throw new InvalidOperationException(
+                            "Data context is not supported by this delegated provider execution path.");
+                    }
+
+                    var agentScope = _scopeManager is null
+                        ? scope
+                        : _scopeManager.CreateAgentScope(scope, new AgentScopeDelegationRequest(
+                            agentId,
+                            permissions: scope.Permissions.Where(permission =>
+                                permission.Action == GovernanceActions.SelectModel &&
+                                permission.ResourceKind == GovernanceResourceKind.Model &&
+                                StringComparer.Ordinal.Equals(permission.ResourceId, providerModelId)),
+                            resourceBoundaries: scope.ResourceBoundaries.Where(boundary =>
+                                boundary.Kind == GovernanceResourceKind.Model &&
+                                StringComparer.Ordinal.Equals(boundary.ResourceId, providerModelId))));
+                    var context = await CreateContextAsync(invocation.ContextRequest, agentScope, agentToken);
                     var providerRequest = new ProviderExecutionRequest(
                         scope.TenantId,
                         scope.ExecutionId,
@@ -223,7 +249,7 @@ public sealed class ProviderExecutionService
                     var key = new ProviderOperationKey(scope.TenantId, scope.ExecutionId, invocation.OperationId);
 
                     return await _operationExecutor.ExecuteModelSelectionAsync(
-                        scope,
+                        agentScope,
                         providerModelId,
                         async token =>
                         {
@@ -233,7 +259,7 @@ public sealed class ProviderExecutionService
                                 providerRequest,
                                 inputHash,
                                 key,
-                                scope,
+                                agentScope,
                                 token);
                             if (response.Outcome != ProviderExecutionOutcome.Completed)
                             {

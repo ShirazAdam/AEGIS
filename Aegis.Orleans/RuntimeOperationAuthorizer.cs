@@ -34,12 +34,17 @@ public sealed class GovernedRuntimeOperationAuthorizer : IRuntimeOperationAuthor
 
         var scope = await GetRequiredScopeAsync(tenantId, executionId, cancellationToken);
 
-        var (capability, resourceKind, resourceId) = entityKind == RuntimeEntityKind.DataAsset
-            ? (Capability.AccessData, GovernanceResourceKind.DataAsset, entityId.ToString("D"))
-            : (
-                write ? Capability.ManageExecution : Capability.AccessData,
-                GovernanceResourceKind.ExecutionEntity,
-                $"{entityKind}:{entityId:D}");
+        var (capability, resourceKind, resourceId) = entityKind switch
+        {
+            RuntimeEntityKind.DataAsset =>
+                (Capability.AccessData, GovernanceResourceKind.DataAsset, entityId.ToString("D")),
+            RuntimeEntityKind.GoalDispatch =>
+                (Capability.ManageExecution, GovernanceResourceKind.ExecutionEntity,
+                    Aegis.Orchestration.GoalSubmissionService.SubmissionResourceId),
+            _ =>
+                (write ? Capability.ManageExecution : Capability.AccessData,
+                    GovernanceResourceKind.ExecutionEntity, $"{entityKind}:{entityId:D}")
+        };
 
         return await _operationExecutor.ExecuteCapabilityAsync(
             scope,

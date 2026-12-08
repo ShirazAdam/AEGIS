@@ -10,6 +10,26 @@ namespace Aegis.UnitTests;
 public sealed class ProviderFrameworkTests
 {
     [Fact]
+    public async Task DelegatedProviderUsesAgentIdentityAndRequiresDelegation()
+    {
+        var fixture = await CreateFixture(delegationDepth: 1);
+        var agent = fixture.AgentFactory.Create(new ProviderBackedAgentOptions(
+            "report-agent", AegisAgentRole.Conversation, "test-provider", "test-model", "Instructions"));
+        await agent.InvokeAsync(new AgentInvocationRequest(
+            fixture.Scope.TenantId, fixture.Scope.ExecutionId, Guid.NewGuid(), "Goal"));
+        var events = await fixture.AuditStore.GetExecutionEventsAsync(fixture.Scope.TenantId, fixture.Scope.ExecutionId);
+        Assert.Contains(events, item => item.Kind == AuditEventKind.Provider && item.ActorId == "report-agent");
+
+        var denied = await CreateFixture(delegationDepth: 0);
+        var deniedAgent = denied.AgentFactory.Create(new ProviderBackedAgentOptions(
+            "report-agent", AegisAgentRole.Conversation, "test-provider", "test-model", "Instructions"));
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await deniedAgent.InvokeAsync(new AgentInvocationRequest(
+                denied.Scope.TenantId, denied.Scope.ExecutionId, Guid.NewGuid(), "Goal")));
+        Assert.Equal(0, denied.Provider.RequestCount);
+    }
+
+    [Fact]
     public async Task ProviderBackedAgentRequiresGovernanceAndRecordsUsageAndCost()
     {
         var fixture = await CreateFixture();
@@ -259,7 +279,8 @@ public sealed class ProviderFrameworkTests
     private static async Task<Fixture> CreateFixture(
         bool allowModel = true,
         IAuditEventStore? auditStore = null,
-        IDataContextProvider? dataContextProvider = null)
+        IDataContextProvider? dataContextProvider = null,
+        int? delegationDepth = null)
     {
         var tenantId = Guid.NewGuid();
         var providerId = "test-provider";
@@ -290,10 +311,12 @@ public sealed class ProviderFrameworkTests
                 modelResourceId));
         }
 
-        var grant = new ExecutionScopeGrant(identity, permissions: permissions, resourceBoundaries: boundaries);
-        var scope = await new ScopeManager(
+        var grant = new ExecutionScopeGrant(identity, permissions: permissions, resourceBoundaries: boundaries,
+            maximumAgentDelegationDepth: delegationDepth ?? 0);
+        var scopeManager = new ScopeManager(
             new FixedIdentityAccessor(identity),
-            new FixedGrantResolver(grant)).ResolveAsync(tenantId, identity.SubjectId);
+            new FixedGrantResolver(grant));
+        var scope = await scopeManager.ResolveAsync(tenantId, identity.SubjectId);
         var eventStore = auditStore ?? new InMemoryAuditEventStore();
         var authorisationService = new AuthorisationService(
             new StaticPolicyEngine(
@@ -330,7 +353,8 @@ public sealed class ProviderFrameworkTests
             new FixedExecutionScopeAccessor(scope),
             operationExecutor,
             eventStore,
-            dataContextProvider);
+            dataContextProvider,
+            delegationDepth.HasValue ? new ProviderAgentDelegation(scopeManager) : null);
 
         return new Fixture(
             scope,
