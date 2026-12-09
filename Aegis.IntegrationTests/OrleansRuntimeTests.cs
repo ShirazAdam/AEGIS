@@ -1,12 +1,20 @@
 using Aegis.Audit;
 using Aegis.Agents;
+using Aegis.Api;
 using Aegis.DataContext;
 using Aegis.ExecutionGraph;
 using Aegis.Governance;
 using Aegis.Orleans;
+using Aegis.Orchestration;
 using Aegis.Providers;
+using Aegis.Tools;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging.Abstractions;
+using System.Security.Cryptography;
+using System.Text;
 using Orleans.Hosting;
 using Orleans.TestingHost;
 
@@ -55,6 +63,124 @@ public sealed class OrleansRuntimeTests : IAsyncLifetime
     }
 
     public Task DisposeAsync() => _cluster.DisposeAsync().AsTask();
+
+    [Fact]
+    public async Task GoalDispatchGrainRequiresCurrentTenantScopedLease()
+    {
+        var workId = Guid.NewGuid();
+        var lease = Guid.NewGuid();
+        RuntimeTestServices.Work = new GoalWorkItem(
+            workId, _scope.TenantId, _scope.ExecutionId, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
+            _scope.SubjectId, _scope.ActorId, new string('A', 64), DateTimeOffset.UtcNow,
+            GoalWorkStatus.Leased, 1, lease, DateTimeOffset.UtcNow.AddMinutes(1), null, null);
+        var grain = _cluster.GrainFactory.GetGrain<IGoalDispatchGrain>(RuntimeGrainKey.Create(_scope.TenantId, workId));
+        await grain.RecordClaimedWorkAsync(_scope.TenantId, _scope.ExecutionId, workId, lease);
+        await grain.RecordClaimedWorkAsync(_scope.TenantId, _scope.ExecutionId, workId, lease);
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            grain.RecordClaimedWorkAsync(_scope.TenantId, _scope.ExecutionId, workId, Guid.NewGuid()));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            grain.RecordClaimedWorkAsync(Guid.NewGuid(), _scope.ExecutionId, workId, lease));
+        RuntimeTestServices.Work = RuntimeTestServices.Work with { LeaseUntil = DateTimeOffset.UtcNow.AddSeconds(-1) };
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            grain.RecordClaimedWorkAsync(_scope.TenantId, _scope.ExecutionId, workId, lease));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task GoalWorkerRunsFrameworkProviderAndGovernedToolThroughOrleans(bool allowModel)
+    {
+        var tenant = Guid.NewGuid();
+        var operation = Guid.NewGuid();
+        var goal = GoalSubmissionService.StableId(tenant, operation, "goal");
+        var task = GoalSubmissionService.StableId(tenant, operation, "goal-task");
+        var workId = GoalSubmissionService.StableId(tenant, operation, "goal-work");
+        const string text = "Prepare a report";
+        const string subject = "worker-subject";
+        var hash = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
+        var submittedAt = DateTimeOffset.UtcNow;
+        await _graph.AddNodeAsync(new ExecutionNode(tenant, goal, ExecutionNodeType.Goal, text, submittedAt,
+            new Dictionary<string, string> { ["contentSha256"] = hash }));
+        await _graph.AddNodeAsync(new ExecutionNode(tenant, task, ExecutionNodeType.Task, "task", submittedAt));
+        RuntimeTestServices.Work = new GoalWorkItem(workId, tenant, operation, operation, goal, task,
+            subject, subject, hash, submittedAt, GoalWorkStatus.Pending, 0, null, null, null, null);
+        RuntimeTestServices.CompletedResponse = null;
+        var values = new Dictionary<string, string?>
+        {
+            ["Aegis:Authorization:Grants:0:TenantId"] = tenant.ToString("D"),
+            ["Aegis:Authorization:Grants:0:SubjectId"] = subject,
+            ["Aegis:Authorization:Grants:0:MaximumAgentDelegationDepth"] = "1",
+            ["Aegis:Internal:ScopeTicketSigningKey"] = Convert.ToBase64String(new byte[32]),
+            ["Aegis:GoalResponses:KeyId"] = "test-key",
+            ["Aegis:GoalResponses:Key"] = Convert.ToBase64String(new byte[32]),
+            ["Aegis:ModelProvider:ProviderId"] = "test-provider",
+            ["Aegis:GoalWorker:ModelId"] = "test-model"
+        };
+        var permissions = new[]
+        {
+            (GovernanceActions.ManageExecution, "ExecutionEntity", "goal.submit"),
+            (GovernanceActions.AccessData, "ExecutionEntity", "goal.read"),
+            (GovernanceActions.InvokeAgent, "Agent", "goal-worker"),
+            (GovernanceActions.InvokeTool, "Tool", "goal.metrics"),
+            (GovernanceActions.SelectModel, "Model", "test-provider/test-model")
+        };
+        for (var index = 0; index < permissions.Length; index++)
+        {
+            if (!allowModel && permissions[index].Item2 == "Model") continue;
+            values[$"Aegis:Authorization:Grants:0:Permissions:{index}:Action"] = permissions[index].Item1;
+            values[$"Aegis:Authorization:Grants:0:Permissions:{index}:ResourceKind"] = permissions[index].Item2;
+            values[$"Aegis:Authorization:Grants:0:Permissions:{index}:ResourceId"] = permissions[index].Item3;
+        }
+
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+        var identity = new ExecutionIdentityAccessor(new HttpContextAccessor(), configuration);
+        var grants = new ConfiguredExecutionGrants(configuration);
+        var manager = new ScopeManager(identity, grants);
+        var context = new ExecutionScopeContext();
+        var ticket = new ExecutionScopeTicketService(configuration);
+        var accessor = new RequestCurrentExecutionScopeAccessor(context, ticket, identity, manager);
+        var executor = new GovernedOperationExecutor(
+            new AuthorisationService(grants, new ExecutionGraphAuthorisationAuditSink(_graph, _auditStore)),
+            _auditStore);
+        var provider = new GoalTestProvider();
+        var providerService = new ProviderExecutionService(new ProviderRegistry([provider]), accessor, executor,
+            _auditStore, delegation: new ProviderAgentDelegation(manager));
+        var protector = new GoalResponseProtector(configuration);
+        var worker = new GoalWorkDispatcher(new TestGoalWorkStore(), manager, identity, context, ticket,
+            _cluster.GrainFactory, _graph, executor, new GoalTextMetricsTool(executor, _auditStore, _graph),
+            new ProviderFrameworkReasoning(new ProviderBackedAgentFactory(providerService)), protector,
+            configuration, NullLogger<GoalWorkDispatcher>.Instance);
+        try
+        {
+            await worker.StartAsync(CancellationToken.None);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            while (RuntimeTestServices.Work?.Status is GoalWorkStatus.Pending or GoalWorkStatus.Leased or GoalWorkStatus.Dispatching)
+            {
+                await Task.Delay(50, timeout.Token);
+            }
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+            worker.Dispose();
+        }
+
+        Assert.Equal(allowModel ? GoalWorkStatus.Completed : GoalWorkStatus.Uncertain, RuntimeTestServices.Work!.Status);
+        Assert.Equal(allowModel ? 1 : 0, provider.Count);
+        if (allowModel)
+        {
+            Assert.Equal("model response", protector.Unprotect(tenant, operation, workId, RuntimeTestServices.CompletedResponse!));
+        }
+        else
+        {
+            Assert.Null(RuntimeTestServices.CompletedResponse);
+        }
+        var replay = await new ExecutionReplayService(_auditStore).ReplayAsync(tenant, operation);
+        Assert.True(replay.IntegrityVerified);
+        Assert.True(replay.IsComplete);
+        Assert.Contains(replay.Events, item => item.Kind == AuditEventKind.Tool);
+        Assert.Equal(allowModel, replay.Events.Any(item => item.Kind == AuditEventKind.Provider));
+    }
 
     [Fact]
     public async Task GoalAndTaskGrainsEnforceVersionedGraphEventsAndRejectCrossTenantCalls()
@@ -483,6 +609,7 @@ public sealed class OrleansRuntimeTests : IAsyncLifetime
                 services.AddSingleton<IExecutionGraph>(RuntimeTestServices.Graph);
                 services.AddSingleton<IAuditEventStore>(RuntimeTestServices.AuditStore);
                 services.AddSingleton<ICurrentExecutionScopeAccessor, TestExecutionScopeAccessor>();
+                services.AddSingleton<IGoalWorkStore, TestGoalWorkStore>();
                 services.AddSingleton<IAuthorisationService>(serviceProvider =>
                     new AuthorisationService(
                         new StaticPolicyEngine(
@@ -539,6 +666,74 @@ public sealed class OrleansRuntimeTests : IAsyncLifetime
         public static IExecutionGraph Graph { get; set; } = null!;
         public static IAuditEventStore AuditStore { get; set; } = null!;
         public static ExecutionScope Scope { get; set; } = null!;
+        public static GoalWorkItem? Work { get; set; }
+        public static ProtectedGoalResponse? CompletedResponse { get; set; }
+    }
+
+    private sealed class TestGoalWorkStore : IGoalWorkStore
+    {
+        public ValueTask<GoalWorkItem?> GetAsync(Guid tenantId, Guid workId, CancellationToken cancellationToken = default)
+        {
+            var work = RuntimeTestServices.Work;
+            return ValueTask.FromResult(work?.TenantId == tenantId && work.WorkId == workId ? work : null);
+        }
+
+        public ValueTask<GoalWorkItem> SubmitAsync(GoalSubmissionRecord submission, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public ValueTask<GoalWorkItem?> ClaimNextAsync(string workerId, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
+        {
+            var work = RuntimeTestServices.Work;
+            if (work?.Status != GoalWorkStatus.Pending) return ValueTask.FromResult<GoalWorkItem?>(null);
+            work = work with { Status = GoalWorkStatus.Leased, Attempt = work.Attempt + 1,
+                LeaseToken = Guid.NewGuid(), LeaseUntil = DateTimeOffset.UtcNow.Add(leaseDuration) };
+            RuntimeTestServices.Work = work;
+            return ValueTask.FromResult<GoalWorkItem?>(work);
+        }
+        public ValueTask<bool> MarkDispatchStartedAsync(Guid workId, Guid leaseToken, CancellationToken cancellationToken = default)
+        {
+            var work = RuntimeTestServices.Work;
+            if (work?.WorkId != workId || work.LeaseToken != leaseToken || work.Status != GoalWorkStatus.Leased)
+                return ValueTask.FromResult(false);
+            RuntimeTestServices.Work = work with { Status = GoalWorkStatus.Dispatching, DispatchStartedAt = DateTimeOffset.UtcNow };
+            return ValueTask.FromResult(true);
+        }
+        public ValueTask<bool> CompleteAsync(Guid workId, Guid leaseToken, string responseSha256, ProtectedGoalResponse response, string providerId, string modelId, CancellationToken cancellationToken = default)
+        {
+            var work = RuntimeTestServices.Work;
+            if (work?.WorkId != workId || work.LeaseToken != leaseToken || work.Status != GoalWorkStatus.Dispatching)
+                return ValueTask.FromResult(false);
+            RuntimeTestServices.CompletedResponse = response;
+            RuntimeTestServices.Work = work with { Status = GoalWorkStatus.Completed };
+            return ValueTask.FromResult(true);
+        }
+        public ValueTask<StoredGoalResponse?> GetResponseAsync(Guid tenantId, Guid executionId, string subjectId, CancellationToken cancellationToken = default) => throw new NotSupportedException();
+        public ValueTask<bool> FailAsync(Guid workId, Guid leaseToken, string errorCode, bool uncertain, CancellationToken cancellationToken = default)
+        {
+            var work = RuntimeTestServices.Work;
+            if (work?.WorkId != workId || work.LeaseToken != leaseToken) return ValueTask.FromResult(false);
+            RuntimeTestServices.Work = work with { Status = uncertain ? GoalWorkStatus.Uncertain : GoalWorkStatus.Failed, LastErrorCode = errorCode };
+            return ValueTask.FromResult(true);
+        }
+        public ValueTask<bool> ReleaseBeforeDispatchAsync(Guid workId, Guid leaseToken, CancellationToken cancellationToken = default)
+        {
+            var work = RuntimeTestServices.Work;
+            if (work?.WorkId != workId || work.LeaseToken != leaseToken) return ValueTask.FromResult(false);
+            RuntimeTestServices.Work = work with { Status = GoalWorkStatus.Failed, LastErrorCode = "PreDispatchFailure" };
+            return ValueTask.FromResult(true);
+        }
+    }
+
+    private sealed class GoalTestProvider : IExecutionProvider
+    {
+        public string ProviderId => "test-provider";
+        public ProviderCapabilities Capabilities { get; } =
+            new("test-provider", ["test-model"], false, false, ProviderCostReporting.None);
+        public int Count { get; private set; }
+        public ValueTask<ProviderExecutionResponse> ExecuteAsync(ProviderExecutionRequest request, CancellationToken cancellationToken = default)
+        {
+            Count++;
+            return ValueTask.FromResult(new ProviderExecutionResponse(request.OperationId, ProviderId,
+                ProviderExecutionOutcome.Completed, ProviderCost.Unknown, output: "model response"));
+        }
     }
 
     private sealed class TestExecutionScopeAccessor : ICurrentExecutionScopeAccessor

@@ -12,6 +12,7 @@ public static class ProviderServiceCollectionExtensions
         services.TryAddSingleton<ProviderRegistry>();
         services.TryAddSingleton<ProviderExecutionService>();
         services.TryAddSingleton<ProviderBackedAgentFactory>();
+        services.TryAddSingleton<ProviderFrameworkReasoning>();
         return services;
     }
 

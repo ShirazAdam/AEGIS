@@ -28,7 +28,8 @@ public sealed class GoalWorkDispatcher : BackgroundService
     private readonly IExecutionGraph _graph;
     private readonly IGovernedOperationExecutor _operationExecutor;
     private readonly GoalTextMetricsTool _metricsTool;
-    private readonly ProviderBackedAgentFactory _agentFactory;
+    private readonly ProviderFrameworkReasoning _reasoning;
+    private readonly IGoalResponseProtector _responseProtector;
     private readonly string _providerId;
     private readonly string _modelId;
     private readonly string _instructions;
@@ -45,7 +46,8 @@ public sealed class GoalWorkDispatcher : BackgroundService
         IExecutionGraph graph,
         IGovernedOperationExecutor operationExecutor,
         GoalTextMetricsTool metricsTool,
-        ProviderBackedAgentFactory agentFactory,
+        ProviderFrameworkReasoning reasoning,
+        IGoalResponseProtector responseProtector,
         IConfiguration configuration,
         ILogger<GoalWorkDispatcher> logger)
     {
@@ -58,7 +60,8 @@ public sealed class GoalWorkDispatcher : BackgroundService
         _graph = graph ?? throw new ArgumentNullException(nameof(graph));
         _operationExecutor = operationExecutor ?? throw new ArgumentNullException(nameof(operationExecutor));
         _metricsTool = metricsTool ?? throw new ArgumentNullException(nameof(metricsTool));
-        _agentFactory = agentFactory ?? throw new ArgumentNullException(nameof(agentFactory));
+        _reasoning = reasoning ?? throw new ArgumentNullException(nameof(reasoning));
+        _responseProtector = responseProtector ?? throw new ArgumentNullException(nameof(responseProtector));
         ArgumentNullException.ThrowIfNull(configuration);
         _providerId = configuration["Aegis:ModelProvider:ProviderId"] ?? "openai-compatible";
         _modelId = configuration["Aegis:GoalWorker:ModelId"]
@@ -196,18 +199,23 @@ public sealed class GoalWorkDispatcher : BackgroundService
                     var agentScope = _scopeManager.CreateAgentScope(scope, new AgentScopeDelegationRequest(
                         AgentId,
                         permissions: scope.Permissions.Where(permission =>
-                            permission.Action == GovernanceActions.InvokeTool &&
-                            permission.ResourceKind == GovernanceResourceKind.Tool &&
-                            StringComparer.Ordinal.Equals(permission.ResourceId, GoalTextMetricsTool.ToolId)),
+                            (permission.Action == GovernanceActions.InvokeAgent &&
+                             permission.ResourceKind == GovernanceResourceKind.Agent &&
+                             StringComparer.Ordinal.Equals(permission.ResourceId, AgentId)) ||
+                            (permission.Action == GovernanceActions.InvokeTool &&
+                             permission.ResourceKind == GovernanceResourceKind.Tool &&
+                             StringComparer.Ordinal.Equals(permission.ResourceId, GoalTextMetricsTool.ToolId))),
                         resourceBoundaries: scope.ResourceBoundaries.Where(boundary =>
-                            boundary.Kind == GovernanceResourceKind.Tool &&
-                            StringComparer.Ordinal.Equals(boundary.ResourceId, GoalTextMetricsTool.ToolId))));
+                            (boundary.Kind == GovernanceResourceKind.Agent &&
+                             StringComparer.Ordinal.Equals(boundary.ResourceId, AgentId)) ||
+                            (boundary.Kind == GovernanceResourceKind.Tool &&
+                             StringComparer.Ordinal.Equals(boundary.ResourceId, GoalTextMetricsTool.ToolId)))));
                     return await _metricsTool.ExecuteAsync(
                         agentScope,
                         work.GoalId,
                         work.OperationId,
                         AgentId,
-                        GoalSubmissionService.StableId(work.TenantId, work.OperationId, "goal-metrics-operation"),
+                        GoalSubmissionService.StableId(work.TenantId, work.OperationId, $"goal-metrics-operation-{work.Attempt}"),
                         goal.Name,
                         token);
                 },
@@ -230,15 +238,16 @@ public sealed class GoalWorkDispatcher : BackgroundService
             }
 
             dispatchStarted = true;
-            var agent = _agentFactory.Create(new ProviderBackedAgentOptions(
+            var agentOptions = new ProviderBackedAgentOptions(
                 AgentId,
                 AegisAgentRole.Conversation,
                 _providerId,
                 _modelId,
-                _instructions));
+                _instructions);
             var prompt = $"{goal.Name}{Environment.NewLine}{Environment.NewLine}" +
                          $"A local, governed text-metrics tool counted {metrics.WordCount} words and {metrics.CharacterCount} characters.";
-            var result = await agent.InvokeAsync(
+            var result = await _reasoning.InvokeAsync(
+                agentOptions,
                 new AgentInvocationRequest(
                     work.TenantId,
                     work.ExecutionId,
@@ -251,6 +260,7 @@ public sealed class GoalWorkDispatcher : BackgroundService
                     work.WorkId,
                     RequireLease(work),
                     Hash(result.Output),
+                    _responseProtector.Protect(work.TenantId, work.ExecutionId, work.WorkId, result.Output),
                     _providerId,
                     _modelId,
                     CancellationToken.None))

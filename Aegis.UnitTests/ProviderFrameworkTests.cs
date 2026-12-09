@@ -10,6 +10,30 @@ namespace Aegis.UnitTests;
 public sealed class ProviderFrameworkTests
 {
     [Fact]
+    public async Task FrameworkReasoningUsesGovernedProviderAndPreservesOperationIdentity()
+    {
+        var fixture = await CreateFixture(delegationDepth: 1);
+        var operation = Guid.NewGuid();
+        var reasoning = new ProviderFrameworkReasoning(fixture.AgentFactory);
+        var result = await reasoning.InvokeAsync(
+            new ProviderBackedAgentOptions("report-agent", AegisAgentRole.Conversation,
+                "test-provider", "test-model", "Instructions"),
+            new AgentInvocationRequest(fixture.Scope.TenantId, fixture.Scope.ExecutionId,
+                Guid.NewGuid(), "A goal", operationId: operation));
+        Assert.Equal("provider answer", result.Output);
+        Assert.Equal(1, fixture.Provider.RequestCount);
+        Assert.Equal(operation, fixture.Provider.LastRequest!.OperationId);
+
+        var denied = await CreateFixture(allowModel: false, delegationDepth: 1);
+        await Assert.ThrowsAsync<AuthorisationDeniedException>(async () =>
+            await new ProviderFrameworkReasoning(denied.AgentFactory).InvokeAsync(
+                new ProviderBackedAgentOptions("report-agent", AegisAgentRole.Conversation,
+                    "test-provider", "test-model", "Instructions"),
+                new AgentInvocationRequest(denied.Scope.TenantId, denied.Scope.ExecutionId, Guid.NewGuid(), "A goal")));
+        Assert.Equal(0, denied.Provider.RequestCount);
+    }
+
+    [Fact]
     public async Task DelegatedProviderUsesAgentIdentityAndRequiresDelegation()
     {
         var fixture = await CreateFixture(delegationDepth: 1);

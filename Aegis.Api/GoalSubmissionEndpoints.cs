@@ -36,11 +36,11 @@ public static class GoalSubmissionEndpoints
                     }
 
                     var idempotencyHeader = httpContext.Request.Headers["Idempotency-Key"].FirstOrDefault();
-                    var operationId = Guid.NewGuid();
-                    if (idempotencyHeader is not null &&
-                        (!Guid.TryParse(idempotencyHeader, out operationId) || operationId == Guid.Empty))
+                    if (httpContext.Request.Headers["Idempotency-Key"].Count != 1 ||
+                        !Guid.TryParse(idempotencyHeader, out var operationId) ||
+                        operationId == Guid.Empty)
                     {
-                        return Results.BadRequest(new { error = "Idempotency-Key must be a non-empty GUID." });
+                        return Results.BadRequest(new { error = "Provide one Idempotency-Key header containing a non-empty GUID." });
                     }
 
                     var scope = await scopeManager.ResolveForExecutionAsync(
@@ -56,6 +56,44 @@ public static class GoalSubmissionEndpoints
                             operationId,
                             cancellationToken);
                         return Results.Accepted(value: result);
+                    }
+                    catch (AuthorisationDeniedException)
+                    {
+                        return Results.Forbid();
+                    }
+                })
+            .RequireAuthorization();
+
+        app.MapGet(
+                "/api/goals/{executionId:guid}/response",
+                async (
+                    Guid executionId,
+                    HttpContext httpContext,
+                    ITrustedExecutionIdentityAccessor identityAccessor,
+                    IScopeManager scopeManager,
+                    ExecutionScopeContext scopeContext,
+                    GoalResponseService responses,
+                    CancellationToken cancellationToken) =>
+                {
+                    if (executionId == Guid.Empty)
+                    {
+                        return Results.BadRequest();
+                    }
+
+                    var identity = await identityAccessor.GetCurrentIdentityAsync(cancellationToken);
+                    if (identity is null)
+                    {
+                        return Results.Unauthorized();
+                    }
+
+                    var scope = await scopeManager.ResolveForExecutionAsync(
+                        identity.TenantId, identity.SubjectId, executionId, cancellationToken);
+                    using var scopeLease = scopeContext.Enter(scope);
+                    try
+                    {
+                        var response = await responses.GetAsync(executionId, cancellationToken);
+                        httpContext.Response.Headers.CacheControl = "no-store";
+                        return response is null ? Results.NotFound() : Results.Ok(new { response });
                     }
                     catch (AuthorisationDeniedException)
                     {

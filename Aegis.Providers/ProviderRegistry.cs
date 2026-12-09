@@ -227,12 +227,17 @@ public sealed class ProviderExecutionService
                         : _scopeManager.CreateAgentScope(scope, new AgentScopeDelegationRequest(
                             agentId,
                             permissions: scope.Permissions.Where(permission =>
-                                permission.Action == GovernanceActions.SelectModel &&
-                                permission.ResourceKind == GovernanceResourceKind.Model &&
-                                StringComparer.Ordinal.Equals(permission.ResourceId, providerModelId)),
+                                (permission.Action == GovernanceActions.InvokeAgent &&
+                                 permission.ResourceKind == GovernanceResourceKind.Agent &&
+                                 StringComparer.Ordinal.Equals(permission.ResourceId, agentId)) ||
+                                (permission.Action == GovernanceActions.SelectModel &&
+                                 permission.ResourceKind == GovernanceResourceKind.Model &&
+                                 StringComparer.Ordinal.Equals(permission.ResourceId, providerModelId))),
                             resourceBoundaries: scope.ResourceBoundaries.Where(boundary =>
-                                boundary.Kind == GovernanceResourceKind.Model &&
-                                StringComparer.Ordinal.Equals(boundary.ResourceId, providerModelId))));
+                                (boundary.Kind == GovernanceResourceKind.Agent &&
+                                 StringComparer.Ordinal.Equals(boundary.ResourceId, agentId)) ||
+                                (boundary.Kind == GovernanceResourceKind.Model &&
+                                 StringComparer.Ordinal.Equals(boundary.ResourceId, providerModelId)))));
                     var context = await CreateContextAsync(invocation.ContextRequest, agentScope, agentToken);
                     var providerRequest = new ProviderExecutionRequest(
                         scope.TenantId,

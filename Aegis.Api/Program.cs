@@ -21,6 +21,7 @@ builder.Services.AddAegisAgentFramework();
 builder.Services.AddAegisProviderFramework();
 builder.Services.AddAegisMcp();
 var connectionString = builder.Configuration.GetConnectionString("ExecutionGraph");
+var goalSubmissionEnabled = builder.Configuration.GetValue<bool>("Aegis:GoalSubmission:Enabled");
 
 if (args.Contains("--migrate-execution-graph", StringComparer.OrdinalIgnoreCase))
 {
@@ -85,6 +86,7 @@ builder.Services.AddSingleton<ProviderAgentDelegation>();
 builder.Services.AddSingleton<ExecutionScopeContext>();
 builder.Services.AddSingleton<ExecutionScopeTicketService>();
 builder.Services.AddSingleton<ICurrentExecutionScopeAccessor, RequestCurrentExecutionScopeAccessor>();
+builder.Services.AddSingleton<IGoalResponseProtector, GoalResponseProtector>();
 
 builder.Services.AddSingleton<IExecutionGraph>(_ =>
     new SqlServerExecutionGraph(connectionString
@@ -112,6 +114,7 @@ if (!string.IsNullOrWhiteSpace(connectionString))
 {
     builder.Services.AddSingleton<IGoalWorkStore>(_ => new SqlServerGoalWorkStore(connectionString));
     builder.Services.AddSingleton<GoalSubmissionService>();
+    builder.Services.AddSingleton<GoalResponseService>();
 }
 
 var modelProviderSection = builder.Configuration.GetSection("Aegis:ModelProvider");
@@ -128,7 +131,22 @@ var goalWorkerEnabled = builder.Configuration.GetValue<bool>("Aegis:GoalWorker:E
 if (goalWorkerEnabled)
 {
     throw new InvalidOperationException(
-        "Goal dispatch is not enabled: agent scope delegation and end-to-end recovery remain unverified.");
+        "Goal dispatch remains disabled until its SQL Server recovery and end-to-end execution path are verified.");
+}
+
+if (goalSubmissionEnabled)
+{
+    if (string.IsNullOrWhiteSpace(connectionString))
+    {
+        throw new InvalidOperationException(
+            "Set ConnectionStrings:ExecutionGraph before enabling goal submission.");
+    }
+
+    if (string.IsNullOrWhiteSpace(builder.Configuration["Aegis:GoalResponses:KeyId"]))
+    {
+        throw new InvalidOperationException(
+            "Configure Aegis:GoalResponses:KeyId before enabling goal submission and response retrieval.");
+    }
 }
 
 if (!string.IsNullOrWhiteSpace(connectionString))
@@ -163,6 +181,11 @@ var app = builder.Build();
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapGet("/", () => "Hello World!");
+if (goalSubmissionEnabled)
+{
+    _ = app.Services.GetRequiredService<IGoalResponseProtector>();
+    app.MapGoalSubmission();
+}
 app.Run();
 
 public partial class Program

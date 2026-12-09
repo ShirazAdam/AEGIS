@@ -56,9 +56,9 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
             GoalSubmissionService.StableId(
                 submission.TenantId,
                 submission.OperationId,
-                "goal-depends-on-task"),
-            submission.GoalId,
+                "task-depends-on-goal"),
             submission.TaskId,
+            submission.GoalId,
             ExecutionRelationshipType.DependsOn,
             submission.SubmittedAt);
 
@@ -206,6 +206,13 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
             }
         }
 
+        if (claimed is not null)
+        {
+            await AppendGoalStatusAsync(connection, transaction, claimed, "Leased", DateTimeOffset.UtcNow,
+                GoalSubmissionService.StableId(claimed.TenantId, claimed.OperationId, $"lease-{claimed.Attempt}-audit"),
+                cancellationToken);
+        }
+
         await transaction.CommitAsync(cancellationToken);
         return claimed;
     }
@@ -237,25 +244,48 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
         return await reader.ReadAsync(cancellationToken) ? ReadWorkItem(reader) : null;
     }
 
-    public ValueTask<bool> MarkDispatchStartedAsync(
+    public async ValueTask<bool> MarkDispatchStartedAsync(
         Guid workId,
         Guid leaseToken,
-        CancellationToken cancellationToken = default) =>
-        UpdateLeaseAsync(
+        CancellationToken cancellationToken = default)
+    {
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(
+            IsolationLevel.Serializable, cancellationToken);
+        var work = await GetLeasedWorkAsync(connection, transaction, workId, leaseToken, "Leased", cancellationToken);
+        if (work is null || work.DispatchStartedAt is not null)
+        {
+            return false;
+        }
+
+        await using var command = new SqlCommand(
             """
             UPDATE dbo.ExecutionWorkItems
             SET Status = 'Dispatching', DispatchStartedAt = SYSUTCDATETIME()
             WHERE WorkId = @WorkId AND LeaseToken = @LeaseToken AND Status = 'Leased'
               AND DispatchStartedAt IS NULL AND LeaseUntil > SYSUTCDATETIME();
             """,
-            workId,
-            leaseToken,
+            connection, transaction);
+        command.Parameters.Add("@WorkId", SqlDbType.UniqueIdentifier).Value = workId;
+        command.Parameters.Add("@LeaseToken", SqlDbType.UniqueIdentifier).Value = leaseToken;
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+        {
+            return false;
+        }
+
+        await AppendGoalStatusAsync(connection, transaction, work, "DispatchStarted", DateTimeOffset.UtcNow,
+            GoalSubmissionService.StableId(work.TenantId, work.OperationId, $"dispatch-{work.Attempt}-audit"),
             cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
 
     public async ValueTask<bool> CompleteAsync(
         Guid workId,
         Guid leaseToken,
         string responseSha256,
+        ProtectedGoalResponse response,
         string providerId,
         string modelId,
         CancellationToken cancellationToken = default) =>
@@ -263,6 +293,7 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
             workId,
             leaseToken,
             responseSha256,
+            response,
             providerId,
             modelId,
             cancellationToken);
@@ -271,6 +302,7 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
         Guid workId,
         Guid leaseToken,
         string responseSha256,
+        ProtectedGoalResponse response,
         string providerId,
         string modelId,
         CancellationToken cancellationToken)
@@ -278,6 +310,14 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
         if (!AuditEventIntegrity.IsHash(responseSha256))
         {
             throw new ArgumentException("A SHA-256 response digest is required.", nameof(responseSha256));
+        }
+
+        ArgumentNullException.ThrowIfNull(response);
+        if (string.IsNullOrWhiteSpace(response.KeyId) || response.KeyId.Length > 64 ||
+            response.Nonce.Length != 16 || response.Tag.Length != 24 ||
+            response.Ciphertext.Length > 5_592_408)
+        {
+            throw new ArgumentException("The protected goal response envelope is invalid.", nameof(response));
         }
 
         ValidateProviderIdentifier(providerId, nameof(providerId), 64, allowSlash: false);
@@ -298,6 +338,25 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
         {
             await transaction.RollbackAsync(cancellationToken);
             return false;
+        }
+
+        await using (var responseCommand = new SqlCommand(
+            """
+            INSERT INTO dbo.ExecutionGoalResponses
+                (WorkId, TenantId, ExecutionId, ResponseSha256, KeyId, Nonce, Ciphertext, AuthenticationTag)
+            VALUES
+                (@WorkId, @TenantId, @ExecutionId, @ResponseSha256, @KeyId, @Nonce, @Ciphertext, @Tag);
+            """, connection, transaction))
+        {
+            responseCommand.Parameters.Add("@WorkId", SqlDbType.UniqueIdentifier).Value = work.WorkId;
+            responseCommand.Parameters.Add("@TenantId", SqlDbType.UniqueIdentifier).Value = work.TenantId;
+            responseCommand.Parameters.Add("@ExecutionId", SqlDbType.UniqueIdentifier).Value = work.ExecutionId;
+            responseCommand.Parameters.Add("@ResponseSha256", SqlDbType.VarChar, 64).Value = responseSha256;
+            responseCommand.Parameters.Add("@KeyId", SqlDbType.VarChar, 64).Value = response.KeyId;
+            responseCommand.Parameters.Add("@Nonce", SqlDbType.VarChar, 16).Value = response.Nonce;
+            responseCommand.Parameters.Add("@Ciphertext", SqlDbType.VarChar, -1).Value = response.Ciphertext;
+            responseCommand.Parameters.Add("@Tag", SqlDbType.VarChar, 24).Value = response.Tag;
+            await responseCommand.ExecuteNonQueryAsync(cancellationToken);
         }
 
         var completedAt = DateTimeOffset.UtcNow;
@@ -343,6 +402,47 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
 
         await transaction.CommitAsync(cancellationToken);
         return true;
+    }
+
+    public async ValueTask<StoredGoalResponse?> GetResponseAsync(
+        Guid tenantId, Guid executionId, string subjectId, CancellationToken cancellationToken = default)
+    {
+        if (tenantId == Guid.Empty || executionId == Guid.Empty || string.IsNullOrWhiteSpace(subjectId) ||
+            subjectId.Length > 256)
+        {
+            throw new ArgumentException("A tenant, execution and subject are required.");
+        }
+
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new SqlCommand(
+            """
+            SELECT r.WorkId, r.ExecutionId, r.ResponseSha256, r.KeyId, r.Nonce, r.Ciphertext, r.AuthenticationTag
+            FROM dbo.ExecutionGoalResponses r
+            INNER JOIN dbo.ExecutionWorkItems w ON w.WorkId = r.WorkId
+                AND w.TenantId = r.TenantId AND w.ExecutionId = r.ExecutionId
+            WHERE r.TenantId = @TenantId AND r.ExecutionId = @ExecutionId
+                AND w.SubjectId COLLATE Latin1_General_100_BIN2 = @SubjectId COLLATE Latin1_General_100_BIN2
+                AND DATALENGTH(w.SubjectId) = DATALENGTH(@SubjectId)
+                AND w.Status = 'Completed';
+            """, connection);
+        command.Parameters.Add("@TenantId", SqlDbType.UniqueIdentifier).Value = tenantId;
+        command.Parameters.Add("@ExecutionId", SqlDbType.UniqueIdentifier).Value = executionId;
+        command.Parameters.Add("@SubjectId", SqlDbType.NVarChar, 256).Value = subjectId;
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+        {
+            return null;
+        }
+
+        var result = new StoredGoalResponse(reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2),
+            new ProtectedGoalResponse(reader.GetString(3), reader.GetString(4), reader.GetString(5), reader.GetString(6)));
+        if (await reader.ReadAsync(cancellationToken))
+        {
+            throw new InvalidOperationException("Multiple responses exist for the same execution.");
+        }
+
+        return result;
     }
 
     public async ValueTask<bool> FailAsync(
@@ -457,7 +557,7 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
             """
             UPDATE dbo.ExecutionWorkItems
             SET Status = CASE WHEN Attempt < @MaximumAttempts THEN 'Pending' ELSE 'Failed' END,
-                NextAttemptAt = DATEADD(SECOND, CASE WHEN Attempt * 5 > 300 THEN 300 ELSE Attempt * 5 END, SYSUTCDATETIME()),
+                NextAttemptAt = DATEADD(SECOND, @DelaySeconds, SYSUTCDATETIME()),
                 LastErrorCode = CASE WHEN Attempt < @MaximumAttempts THEN LastErrorCode ELSE 'AttemptLimitExceeded' END,
                 LeaseToken = NULL, LeaseOwner = NULL, LeaseUntil = NULL
             WHERE WorkId = @WorkId AND LeaseToken = @LeaseToken
@@ -467,6 +567,7 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
         command.Parameters.Add("@WorkId", SqlDbType.UniqueIdentifier).Value = workId;
         command.Parameters.Add("@LeaseToken", SqlDbType.UniqueIdentifier).Value = leaseToken;
         command.Parameters.Add("@MaximumAttempts", SqlDbType.Int).Value = MaximumAttempts;
+        command.Parameters.Add("@DelaySeconds", SqlDbType.Int).Value = RetryDelaySeconds(work.Attempt);
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
         {
             return false;
@@ -517,42 +618,22 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
             """
             UPDATE dbo.ExecutionWorkItems
             SET Status = @Status, LastErrorCode = @ErrorCode,
+                NextAttemptAt = CASE WHEN @RetryPending = 1
+                    THEN DATEADD(SECOND, @DelaySeconds, SYSUTCDATETIME())
+                    ELSE NextAttemptAt END,
                 LeaseToken = NULL, LeaseOwner = NULL, LeaseUntil = NULL
             WHERE WorkId = @WorkId AND LeaseToken = @LeaseToken;
             """, connection, transaction);
         update.Parameters.Add("@Status", SqlDbType.VarChar, 16).Value = terminal ? status : "Pending";
         update.Parameters.Add("@ErrorCode", SqlDbType.VarChar, 128).Value = (object?)error ?? DBNull.Value;
+        update.Parameters.Add("@RetryPending", SqlDbType.Bit).Value = !terminal;
+        update.Parameters.Add("@DelaySeconds", SqlDbType.Int).Value = RetryDelaySeconds(work.Attempt);
         update.Parameters.Add("@WorkId", SqlDbType.UniqueIdentifier).Value = work.WorkId;
         update.Parameters.Add("@LeaseToken", SqlDbType.UniqueIdentifier).Value = work.LeaseToken!.Value;
         if (await update.ExecuteNonQueryAsync(cancellationToken) != 1)
         {
             throw new InvalidOperationException("The expired work lease changed during recovery.");
         }
-    }
-
-    private async ValueTask<bool> UpdateLeaseAsync(
-        string sql,
-        Guid workId,
-        Guid leaseToken,
-        CancellationToken cancellationToken,
-        params (string Name, SqlDbType Type, object Value)[] parameters)
-    {
-        if (workId == Guid.Empty || leaseToken == Guid.Empty)
-        {
-            throw new ArgumentException("Work and lease identifiers are required.");
-        }
-
-        await using var connection = new SqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new SqlCommand(sql, connection);
-        command.Parameters.Add("@WorkId", SqlDbType.UniqueIdentifier).Value = workId;
-        command.Parameters.Add("@LeaseToken", SqlDbType.UniqueIdentifier).Value = leaseToken;
-        foreach (var (name, type, value) in parameters)
-        {
-            command.Parameters.Add(name, type).Value = value;
-        }
-
-        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
     private static async Task<GoalWorkItem?> FindByOperationAsync(
@@ -1030,6 +1111,9 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
             reader.IsDBNull(13) ? null : reader.GetFieldValue<DateTimeOffset>(13),
             reader.IsDBNull(14) ? null : reader.GetFieldValue<DateTimeOffset>(14),
             reader.IsDBNull(15) ? null : reader.GetString(15));
+
+    private static int RetryDelaySeconds(int attempt) =>
+        (int)Math.Clamp(Math.Max(attempt, 1) * 5L, 5, 300);
 
     private static void ValidateSubmission(GoalSubmissionRecord submission)
     {

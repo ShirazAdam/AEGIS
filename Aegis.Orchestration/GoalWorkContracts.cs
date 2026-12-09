@@ -40,6 +40,24 @@ public sealed record GoalWorkItem(
     DateTimeOffset? DispatchStartedAt,
     string? LastErrorCode);
 
+public sealed record ProtectedGoalResponse(
+    string KeyId,
+    string Nonce,
+    string Ciphertext,
+    string Tag);
+
+public sealed record StoredGoalResponse(
+    Guid WorkId,
+    Guid ExecutionId,
+    string ResponseSha256,
+    ProtectedGoalResponse Response);
+
+public interface IGoalResponseProtector
+{
+    ProtectedGoalResponse Protect(Guid tenantId, Guid executionId, Guid workId, string plaintext);
+    string Unprotect(Guid tenantId, Guid executionId, Guid workId, ProtectedGoalResponse response);
+}
+
 public interface IGoalWorkStore
 {
     ValueTask<GoalWorkItem> SubmitAsync(
@@ -65,8 +83,15 @@ public interface IGoalWorkStore
         Guid workId,
         Guid leaseToken,
         string responseSha256,
+        ProtectedGoalResponse response,
         string providerId,
         string modelId,
+        CancellationToken cancellationToken = default);
+
+    ValueTask<StoredGoalResponse?> GetResponseAsync(
+        Guid tenantId,
+        Guid executionId,
+        string subjectId,
         CancellationToken cancellationToken = default);
 
     ValueTask<bool> FailAsync(

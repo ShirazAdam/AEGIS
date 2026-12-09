@@ -68,6 +68,14 @@ public sealed class GoalIdentityTests
     }
 
     [Fact]
+    public void ScopeTicketsRequireAConfiguredSharedSigningKey()
+    {
+        var configuration = new ConfigurationBuilder().Build();
+
+        Assert.Throws<InvalidOperationException>(() => new ExecutionScopeTicketService(configuration));
+    }
+
+    [Fact]
     public async Task RequestContextTicketRebuildsScopeFromCurrentGrant()
     {
         var tenant = Guid.NewGuid();

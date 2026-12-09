@@ -9,6 +9,7 @@
     <EmbeddedResource Include="Migrations\006_OrleansReminders.sql" LogicalName="Aegis.Persistence.Migrations.006_OrleansReminders.sql" />
     <EmbeddedResource Include="Migrations\007_ProviderAuditEvents.sql" LogicalName="Aegis.Persistence.Migrations.007_ProviderAuditEvents.sql" />
     <EmbeddedResource Include="Migrations\008_GoalWorkItems.sql" LogicalName="Aegis.Persistence.Migrations.008_GoalWorkItems.sql" />
+    <EmbeddedResource Include="Migrations\009_GoalResponses.sql" LogicalName="Aegis.Persistence.Migrations.009_GoalResponses.sql" />
   </ItemGroup>
 
   <ItemGroup>

@@ -16,7 +16,8 @@ public sealed class SqlServerExecutionGraphMigrator
         new("005_OrleansClustering", "Aegis.Persistence.Migrations.005_OrleansClustering.sql"),
         new("006_OrleansReminders", "Aegis.Persistence.Migrations.006_OrleansReminders.sql"),
         new("007_ProviderAuditEvents", "Aegis.Persistence.Migrations.007_ProviderAuditEvents.sql"),
-        new("008_GoalWorkItems", "Aegis.Persistence.Migrations.008_GoalWorkItems.sql")
+        new("008_GoalWorkItems", "Aegis.Persistence.Migrations.008_GoalWorkItems.sql"),
+        new("009_GoalResponses", "Aegis.Persistence.Migrations.009_GoalResponses.sql")
     ];
     private readonly string _connectionString;
 

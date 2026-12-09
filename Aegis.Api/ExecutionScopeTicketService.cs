@@ -25,8 +25,8 @@ public sealed class ExecutionScopeTicketService
         var configuredKey = configuration["Aegis:Internal:ScopeTicketSigningKey"];
         if (string.IsNullOrWhiteSpace(configuredKey))
         {
-            _signingKey = RandomNumberGenerator.GetBytes(32);
-            return;
+            throw new InvalidOperationException(
+                "Configure Aegis:Internal:ScopeTicketSigningKey with a shared base64-encoded key of at least 256 bits.");
         }
 
         try
