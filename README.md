@@ -1,6 +1,8 @@
 # AEGIS
 Agent Execution Graph Interconnected System (A.E.G.I.S.) is an Agent Operating System designed for Microsoft Agent Framework and Microsoft Orleans, with goal-driven execution, hierarchical orchestration, capability-governed agents, execution graphs and an auditable execution record across AI models, data and tools.
 
+For a point-in-time project and continuation summary, see the [Aegis handover](docs/AEGIS-HANDOVER.md).
+
 ## Solution structure
 
 The solution targets .NET 11 (`net11.0`) and keeps application hosts at the outer edge. `Aegis.Api` composes the application and infrastructure projects; `Aegis.Web` depends only on the core and shared abstractions. Production libraries do not reference either host, and the project-reference graph is checked for cycles by `Aegis.ArchitectureTests`.
