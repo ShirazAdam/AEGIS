@@ -7,6 +7,7 @@
     <ProjectReference Include="..\Aegis.ExecutionGraph\Aegis.ExecutionGraph.csproj" />
     <ProjectReference Include="..\Aegis.Governance\Aegis.Governance.csproj" />
     <ProjectReference Include="..\Aegis.Orchestration\Aegis.Orchestration.csproj" />
+    <ProjectReference Include="..\Aegis.Security\Aegis.Security.csproj" />
   </ItemGroup>
 
   <ItemGroup>

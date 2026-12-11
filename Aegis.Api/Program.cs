@@ -153,6 +153,9 @@ if (!string.IsNullOrWhiteSpace(connectionString))
 {
     builder.Host.UseOrleans(siloBuilder =>
     {
+        siloBuilder.ConfigureServices(services =>
+            services.AddSingleton<IAgentSessionStateProtector>(_ =>
+                new AgentSessionStateProtector(builder.Configuration)));
         siloBuilder.Configure<ClusterOptions>(options =>
         {
             options.ClusterId = builder.Configuration["Orleans:ClusterId"] ?? "aegis-local";

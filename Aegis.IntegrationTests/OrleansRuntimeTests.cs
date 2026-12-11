@@ -16,6 +16,7 @@ using Microsoft.Extensions.Logging.Abstractions;
 using System.Security.Cryptography;
 using System.Text;
 using Orleans.Hosting;
+using Orleans.Storage;
 using Orleans.TestingHost;
 
 namespace Aegis.IntegrationTests;
@@ -477,6 +478,19 @@ public sealed class OrleansRuntimeTests : IAsyncLifetime
             agentId);
         Assert.NotNull(agentSession);
         Assert.Equal(2, agentSession.Version);
+        Assert.False(string.IsNullOrWhiteSpace(agentSession.SerialisedState));
+        var storedConversationState = RuntimeTestServices.GrainStorage!
+            .ReadStates<ConversationState>("conversation")
+            .Single(saved =>
+                saved.TenantId == tenantId &&
+                saved.ConversationId == conversationIdForAgent &&
+                saved.ExecutionId == agentScope.ExecutionId);
+        var storedAgentSession = storedConversationState.AgentSessions[agentId];
+        Assert.StartsWith(
+            AgentSessionStateProtector.StorageEnvelopePrefix,
+            storedAgentSession.SerialisedState,
+            StringComparison.Ordinal);
+        Assert.DoesNotContain(agentSession.SerialisedState, storedAgentSession.SerialisedState, StringComparison.Ordinal);
         await Assert.ThrowsAsync<InvalidOperationException>(() => storedConversation.SaveAgentSessionAsync(
             tenantId,
             agentScope.ExecutionId,
@@ -605,6 +619,21 @@ public sealed class OrleansRuntimeTests : IAsyncLifetime
             siloBuilder.UseInMemoryReminderService();
             siloBuilder.ConfigureServices(services =>
             {
+                services.AddSingleton<IAgentSessionStateProtector>(_ =>
+                    new AgentSessionStateProtector(new ConfigurationBuilder()
+                        .AddInMemoryCollection(new Dictionary<string, string?>
+                        {
+                            ["Aegis:AgentSessions:KeyId"] = "test-agent-session-key",
+                            ["Aegis:AgentSessions:Key"] = Convert.ToBase64String(new byte[32])
+                        })
+                        .Build()));
+                services.AddKeyedSingleton<IGrainStorage>("AegisRuntime", (serviceProvider, _) =>
+                {
+                    var storage = new CapturingGrainStorage(
+                        serviceProvider.GetRequiredService<IGrainStorageSerializer>());
+                    RuntimeTestServices.GrainStorage = storage;
+                    return storage;
+                });
                 services.AddSingleton<IRuntimeOperationAuthorizer, TestRuntimeOperationAuthorizer>();
                 services.AddSingleton<IExecutionGraph>(RuntimeTestServices.Graph);
                 services.AddSingleton<IAuditEventStore>(RuntimeTestServices.AuditStore);
@@ -666,8 +695,91 @@ public sealed class OrleansRuntimeTests : IAsyncLifetime
         public static IExecutionGraph Graph { get; set; } = null!;
         public static IAuditEventStore AuditStore { get; set; } = null!;
         public static ExecutionScope Scope { get; set; } = null!;
+        public static CapturingGrainStorage? GrainStorage { get; set; }
         public static GoalWorkItem? Work { get; set; }
         public static ProtectedGoalResponse? CompletedResponse { get; set; }
+    }
+
+    private sealed class CapturingGrainStorage(IGrainStorageSerializer serializer) : IGrainStorage
+    {
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<
+            (string StateName, global::Orleans.Runtime.GrainId GrainId),
+            (BinaryData Data, string ETag)> _states = new();
+
+        public IReadOnlyList<T> ReadStates<T>(string stateName)
+            where T : class =>
+            _states
+                .Where(entry => StringComparer.Ordinal.Equals(entry.Key.StateName, stateName))
+                .Select(entry => serializer.Deserialize<T>(entry.Value.Data)
+                    ?? throw new InvalidOperationException("The captured grain state could not be deserialised."))
+                .ToArray();
+
+        public Task ReadStateAsync<T>(
+            string stateName,
+            global::Orleans.Runtime.GrainId grainId,
+            IGrainState<T> grainState) =>
+            ReadStateAsync(stateName, grainId, grainState, CancellationToken.None);
+
+        public Task ReadStateAsync<T>(
+            string stateName,
+            global::Orleans.Runtime.GrainId grainId,
+            IGrainState<T> grainState,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (_states.TryGetValue((stateName, grainId), out var stored))
+            {
+                grainState.State = serializer.Deserialize<T>(stored.Data);
+                grainState.ETag = stored.ETag;
+                grainState.RecordExists = true;
+            }
+            else
+            {
+                grainState.ETag = null;
+                grainState.RecordExists = false;
+            }
+
+            return Task.CompletedTask;
+        }
+
+        public Task WriteStateAsync<T>(
+            string stateName,
+            global::Orleans.Runtime.GrainId grainId,
+            IGrainState<T> grainState) =>
+            WriteStateAsync(stateName, grainId, grainState, CancellationToken.None);
+
+        public Task WriteStateAsync<T>(
+            string stateName,
+            global::Orleans.Runtime.GrainId grainId,
+            IGrainState<T> grainState,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var etag = Guid.NewGuid().ToString("N");
+            _states[(stateName, grainId)] = (serializer.Serialize(grainState.State), etag);
+            grainState.ETag = etag;
+            grainState.RecordExists = true;
+            return Task.CompletedTask;
+        }
+
+        public Task ClearStateAsync<T>(
+            string stateName,
+            global::Orleans.Runtime.GrainId grainId,
+            IGrainState<T> grainState) =>
+            ClearStateAsync(stateName, grainId, grainState, CancellationToken.None);
+
+        public Task ClearStateAsync<T>(
+            string stateName,
+            global::Orleans.Runtime.GrainId grainId,
+            IGrainState<T> grainState,
+            CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            _states.TryRemove((stateName, grainId), out _);
+            grainState.ETag = null;
+            grainState.RecordExists = false;
+            return Task.CompletedTask;
+        }
     }
 
     private sealed class TestGoalWorkStore : IGoalWorkStore
