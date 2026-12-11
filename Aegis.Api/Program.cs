@@ -113,6 +113,8 @@ builder.Services.TryAddSingleton<IRuntimeOperationAuthorizer, GovernedRuntimeOpe
 if (!string.IsNullOrWhiteSpace(connectionString))
 {
     builder.Services.AddSingleton<IGoalWorkStore>(_ => new SqlServerGoalWorkStore(connectionString));
+    builder.Services.AddSingleton<IGraphOutboxStore>(_ => new SqlServerGraphOutboxStore(connectionString));
+    builder.Services.AddTransient<GraphOutboxPublisher>();
     builder.Services.AddSingleton<GoalSubmissionService>();
     builder.Services.AddSingleton<GoalResponseService>();
 }
