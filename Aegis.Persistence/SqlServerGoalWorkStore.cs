@@ -1,4 +1,6 @@
 using System.Data;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Aegis.Audit;
 using Aegis.ExecutionGraph;
@@ -1127,6 +1129,15 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
             !AuditEventIntegrity.IsHash(submission.ContentSha256))
         {
             throw new ArgumentException("The goal submission is invalid or incomplete.", nameof(submission));
+        }
+
+        var contentSha256 = Convert.ToHexString(
+            SHA256.HashData(Encoding.UTF8.GetBytes(submission.GoalText)));
+        if (!StringComparer.OrdinalIgnoreCase.Equals(contentSha256, submission.ContentSha256))
+        {
+            throw new ArgumentException(
+                "The goal content digest does not match the submitted goal text.",
+                nameof(submission));
         }
     }
 
