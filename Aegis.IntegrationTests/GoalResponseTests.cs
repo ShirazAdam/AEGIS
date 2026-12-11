@@ -31,6 +31,70 @@ public sealed class GoalResponseTests
     }
 
     [Fact]
+    public void RetainedPreviousKeyDecryptsExistingEnvelopeWhileProtectUsesOnlyActiveKey()
+    {
+        var oldKey = Convert.ToBase64String(Enumerable.Range(0, 32).Select(value => (byte)value).ToArray());
+        var activeKey = Convert.ToBase64String(Enumerable.Range(32, 32).Select(value => (byte)value).ToArray());
+        var oldProtector = CreateProtector("old-key", oldKey);
+        var activeOnlyProtector = CreateProtector("active-key", activeKey);
+        var rotatingProtector = CreateProtector(
+            "active-key",
+            activeKey,
+            ("old-key", oldKey));
+        var tenant = Guid.NewGuid();
+        var execution = Guid.NewGuid();
+        var work = Guid.NewGuid();
+        var oldEnvelope = oldProtector.Protect(tenant, execution, work, "response from old key");
+
+        var newEnvelope = rotatingProtector.Protect(tenant, execution, work, "response from active key");
+
+        Assert.Equal("old-key", oldEnvelope.KeyId);
+        Assert.Equal("active-key", newEnvelope.KeyId);
+        Assert.Equal("response from old key", rotatingProtector.Unprotect(tenant, execution, work, oldEnvelope));
+        Assert.Equal("response from active key", activeOnlyProtector.Unprotect(tenant, execution, work, newEnvelope));
+        Assert.ThrowsAny<CryptographicException>(() =>
+            rotatingProtector.Unprotect(tenant, execution, work, oldEnvelope with { KeyId = "retired-key" }));
+    }
+
+    [Fact]
+    public void PreviousKeyConfigurationRejectsInvalidIdentifiersAndKeys()
+    {
+        var invalidId = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Aegis:GoalResponses:KeyId"] = "active-key",
+            ["Aegis:GoalResponses:Key"] = Convert.ToBase64String(new byte[32]),
+            ["Aegis:GoalResponses:PreviousKeys:0:KeyId"] = "invalid key id",
+            ["Aegis:GoalResponses:PreviousKeys:0:Key"] = Convert.ToBase64String(new byte[32])
+        }).Build();
+        var invalidKey = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Aegis:GoalResponses:KeyId"] = "active-key",
+            ["Aegis:GoalResponses:Key"] = Convert.ToBase64String(new byte[32]),
+            ["Aegis:GoalResponses:PreviousKeys:0:KeyId"] = "old-key",
+            ["Aegis:GoalResponses:PreviousKeys:0:Key"] = Convert.ToBase64String(new byte[16])
+        }).Build();
+        var invalidBase64 = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Aegis:GoalResponses:KeyId"] = "active-key",
+            ["Aegis:GoalResponses:Key"] = Convert.ToBase64String(new byte[32]),
+            ["Aegis:GoalResponses:PreviousKeys:0:KeyId"] = "old-key",
+            ["Aegis:GoalResponses:PreviousKeys:0:Key"] = "not-base64"
+        }).Build();
+        var duplicateId = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Aegis:GoalResponses:KeyId"] = "active-key",
+            ["Aegis:GoalResponses:Key"] = Convert.ToBase64String(new byte[32]),
+            ["Aegis:GoalResponses:PreviousKeys:0:KeyId"] = "active-key",
+            ["Aegis:GoalResponses:PreviousKeys:0:Key"] = Convert.ToBase64String(new byte[32])
+        }).Build();
+
+        Assert.Throws<InvalidOperationException>(() => new GoalResponseProtector(invalidId));
+        Assert.Throws<InvalidOperationException>(() => new GoalResponseProtector(invalidKey));
+        Assert.Throws<InvalidOperationException>(() => new GoalResponseProtector(invalidBase64));
+        Assert.Throws<InvalidOperationException>(() => new GoalResponseProtector(duplicateId));
+    }
+
+    [Fact]
     public async Task RetrievalRequiresGrantAndSubjectAndAuditsBeforeReturningContent()
     {
         var fixture = await CreateFixture(allow: true);
@@ -69,12 +133,24 @@ public sealed class GoalResponseTests
         Assert.Null(fixture.Store.Subject);
     }
 
-    private static GoalResponseProtector CreateProtector() =>
-        new(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+    private static GoalResponseProtector CreateProtector(
+        string keyId = "test-key",
+        string? key = null,
+        params (string KeyId, string Key)[] previousKeys)
+    {
+        var values = new Dictionary<string, string?>
         {
-            ["Aegis:GoalResponses:KeyId"] = "test-key",
-            ["Aegis:GoalResponses:Key"] = Convert.ToBase64String(new byte[32])
-        }).Build());
+            ["Aegis:GoalResponses:KeyId"] = keyId,
+            ["Aegis:GoalResponses:Key"] = key ?? Convert.ToBase64String(new byte[32])
+        };
+        for (var index = 0; index < previousKeys.Length; index++)
+        {
+            values[$"Aegis:GoalResponses:PreviousKeys:{index}:KeyId"] = previousKeys[index].KeyId;
+            values[$"Aegis:GoalResponses:PreviousKeys:{index}:Key"] = previousKeys[index].Key;
+        }
+
+        return new GoalResponseProtector(new ConfigurationBuilder().AddInMemoryCollection(values).Build());
+    }
 
     private static async Task<Fixture> CreateFixture(bool allow)
     {
