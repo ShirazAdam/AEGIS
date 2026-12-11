@@ -479,8 +479,7 @@ public sealed class OrleansRuntimeTests : IAsyncLifetime
         Assert.NotNull(agentSession);
         Assert.Equal(2, agentSession.Version);
         Assert.False(string.IsNullOrWhiteSpace(agentSession.SerialisedState));
-        var storedConversationState = RuntimeTestServices.GrainStorage!
-            .ReadStates<ConversationState>("conversation")
+        var storedConversationState = RuntimeTestServices.ReadStates<ConversationState>("conversation")
             .Single(saved =>
                 saved.TenantId == tenantId &&
                 saved.ConversationId == conversationIdForAgent &&
@@ -631,7 +630,7 @@ public sealed class OrleansRuntimeTests : IAsyncLifetime
                 {
                     var storage = new CapturingGrainStorage(
                         serviceProvider.GetRequiredService<IGrainStorageSerializer>());
-                    RuntimeTestServices.GrainStorage = storage;
+                    RuntimeTestServices.GrainStorages.Add(storage);
                     return storage;
                 });
                 services.AddSingleton<IRuntimeOperationAuthorizer, TestRuntimeOperationAuthorizer>();
@@ -695,9 +694,13 @@ public sealed class OrleansRuntimeTests : IAsyncLifetime
         public static IExecutionGraph Graph { get; set; } = null!;
         public static IAuditEventStore AuditStore { get; set; } = null!;
         public static ExecutionScope Scope { get; set; } = null!;
-        public static CapturingGrainStorage? GrainStorage { get; set; }
+        public static System.Collections.Concurrent.ConcurrentBag<CapturingGrainStorage> GrainStorages { get; } = [];
         public static GoalWorkItem? Work { get; set; }
         public static ProtectedGoalResponse? CompletedResponse { get; set; }
+
+        public static IReadOnlyList<T> ReadStates<T>(string stateName)
+            where T : class =>
+            GrainStorages.SelectMany(storage => storage.ReadStates<T>(stateName)).ToArray();
     }
 
     private sealed class CapturingGrainStorage(IGrainStorageSerializer serializer) : IGrainStorage
