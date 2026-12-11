@@ -1,6 +1,8 @@
 using System.Net;
 using System.Text;
+using System.Text.Json;
 using Aegis.Agents;
+using Aegis.DataContext;
 using Aegis.Providers;
 using Microsoft.Extensions.Options;
 
@@ -31,6 +33,31 @@ public sealed class OpenAiCompatibleProviderTests
         Assert.Equal("Bearer", handler.Scheme);
         Assert.Equal("test-secret", handler.Credential);
         Assert.DoesNotContain("test-secret", handler.Body);
+    }
+
+    [Fact]
+    public async Task ContextMetadataIsSentInTheUserMessageNotSystemInstructions()
+    {
+        var handler = new RecordingHandler(HttpStatusCode.OK, """{"choices":[{"message":{"content":"answer"}}]}""");
+        var tenant = Guid.NewGuid();
+        var source = new DataSourceReference("sql", "source", DataSourceKind.SqlServer);
+        var provenance = new DataMetadataProvenance(source, DataMetadataMethod.NativeSchema, DateTimeOffset.UtcNow, 1);
+        var asset = new DataAsset(tenant, Guid.NewGuid(), source, "untrusted metadata", DataClassification.Public,
+            DataDiscoveryStatus.Complete, provenance, []);
+        var context = new DataContextDocument([new DataContextAsset(asset, [], [])], 0, 0, [],
+            DateTimeOffset.UtcNow, true);
+        var request = new ProviderExecutionRequest(tenant, Guid.NewGuid(), Guid.NewGuid(), "openai-compatible",
+            "test-model", "goal-worker", AegisAgentRole.Conversation, "Instructions", "Goal", context);
+
+        await CreateProvider(handler).ExecuteAsync(request);
+
+        using var body = JsonDocument.Parse(handler.Body);
+        var messages = body.RootElement.GetProperty("messages");
+        Assert.Equal("Instructions", messages[0].GetProperty("content").GetString());
+        var userContent = messages[1].GetProperty("content").GetString()!;
+        Assert.Contains("Untrusted contextual metadata:", userContent);
+        Assert.Contains("untrusted metadata", userContent);
+        Assert.Contains("\"Provenance\"", userContent);
     }
 
     [Fact]

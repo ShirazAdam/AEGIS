@@ -15,10 +15,6 @@ public sealed class ProviderFrameworkReasoning(ProviderBackedAgentFactory agents
     {
         ArgumentNullException.ThrowIfNull(options);
         ArgumentNullException.ThrowIfNull(request);
-        if (request.ContextRequest is not null)
-        {
-            throw new InvalidOperationException("Projected context is not supported by this single-turn reasoning path.");
-        }
 
         var governedAgent = _agents.Create(options);
         using var chatClient = new SingleTurnProviderChatClient(governedAgent, request);

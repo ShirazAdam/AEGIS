@@ -1,6 +1,7 @@
 using Aegis.Agents;
 using Aegis.Audit;
 using Aegis.DataContext;
+using Aegis.DataDiscovery;
 using Aegis.ExecutionGraph;
 using Aegis.Governance;
 using Aegis.Providers;
@@ -31,6 +32,109 @@ public sealed class ProviderFrameworkTests
                     "test-provider", "test-model", "Instructions"),
                 new AgentInvocationRequest(denied.Scope.TenantId, denied.Scope.ExecutionId, Guid.NewGuid(), "A goal")));
         Assert.Equal(0, denied.Provider.RequestCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FrameworkReasoningProjectsOnlyGovernedContextAndAuditsDataAccess(bool failDataAudit)
+    {
+        var tenant = Guid.NewGuid();
+        var identity = new ExecutionIdentity(tenant, "subject", GovernanceActorKind.Human, "subject");
+        var assetId = Guid.NewGuid();
+        var source = new DataSourceReference("sql", "source", DataSourceKind.SqlServer);
+        var provenance = new DataMetadataProvenance(source, DataMetadataMethod.NativeSchema, DateTimeOffset.UtcNow, 1);
+        var visibleField = new DataField(tenant, assetId, Guid.NewGuid(), "visible", "text", DataClassification.Public, provenance);
+        var hiddenField = new DataField(tenant, assetId, Guid.NewGuid(), "hidden", "text", DataClassification.Confidential, provenance);
+        var permissions = new[]
+        {
+            new GovernancePermission(GovernanceActions.InvokeAgent, GovernanceResourceKind.Agent, "report-agent"),
+            new GovernancePermission(GovernanceActions.SelectModel, GovernanceResourceKind.Model, "test-provider/test-model"),
+            new GovernancePermission(GovernanceActions.GenerateDataContext, GovernanceResourceKind.DataAsset, assetId.ToString("D")),
+            new GovernancePermission(GovernanceActions.ReadDataField, GovernanceResourceKind.DataField, $"{assetId:D}/{visibleField.Id:D}")
+        };
+        var boundaries = new[]
+        {
+            new GovernanceResourceBoundary(GovernanceResourceKind.Agent, "report-agent"),
+            new GovernanceResourceBoundary(GovernanceResourceKind.Model, "test-provider/test-model"),
+            new GovernanceResourceBoundary(GovernanceResourceKind.DataAsset, assetId.ToString("D")),
+            new GovernanceResourceBoundary(GovernanceResourceKind.DataField, $"{assetId:D}/{visibleField.Id:D}")
+        };
+        var grant = new ExecutionScopeGrant(identity, permissions: permissions, resourceBoundaries: boundaries,
+            maximumDataClassification: DataClassification.Internal);
+        var scope = await new ScopeManager(new FixedIdentityAccessor(identity), new FixedGrantResolver(grant))
+            .ResolveAsync(tenant, identity.SubjectId);
+        var scopes = new FixedExecutionScopeAccessor(scope);
+        var audit = new InMemoryAuditEventStore();
+        var rules = permissions.Select((permission, index) =>
+            new GovernancePolicyRule($"rule-{index}", permission, PolicyEffect.Allow, "Allowed",
+                maximumDataClassification: DataClassification.Internal));
+        var authorisation = new AuthorisationService(
+            new StaticPolicyEngine([], [], [new GovernancePolicy("context-test", rules)]),
+            new ExecutionGraphAuthorisationAuditSink(new InMemoryExecutionGraph(), audit));
+        var catalogue = new InMemoryDataCatalogue();
+        var accessScope = new DataAccessScope(tenant, identity.SubjectId);
+        await catalogue.UpsertAsync(accessScope, new DataAsset(
+            tenant, assetId, source, "asset", DataClassification.Internal,
+            DataDiscoveryStatus.Complete, provenance, [visibleField, hiddenField]));
+        var dataAudit = failDataAudit ? new FailDataAuditStore(audit) : (IAuditEventStore)audit;
+        var context = new MetadataDataContextProvider(catalogue, new GovernanceDataAuthorisation(scopes, authorisation, dataAudit));
+        var provider = new TestExecutionProvider();
+        var service = new ProviderExecutionService(new ProviderRegistry([provider]), scopes,
+            new GovernedOperationExecutor(authorisation, audit), audit, context);
+        var reasoning = new ProviderFrameworkReasoning(new ProviderBackedAgentFactory(service));
+        var options = new ProviderBackedAgentOptions("report-agent", AegisAgentRole.Conversation,
+            "test-provider", "test-model", "Instructions");
+        var request = new AgentInvocationRequest(tenant, scope.ExecutionId, Guid.NewGuid(), "Goal",
+            new DataContextRequest(accessScope, [assetId]));
+        if (failDataAudit)
+        {
+            await Assert.ThrowsAsync<IOException>(async () => await reasoning.InvokeAsync(options, request));
+            Assert.Equal(0, provider.RequestCount);
+            return;
+        }
+
+        var result = await reasoning.InvokeAsync(
+            options, request);
+
+        Assert.Equal("provider answer", result.Output);
+        var projected = Assert.Single(provider.LastRequest!.Context!.Assets);
+        Assert.Equal(visibleField.Id, Assert.Single(projected.Fields).Id);
+        Assert.Equal(1, provider.LastRequest.Context.OmittedFieldCount);
+        Assert.Equal(source, projected.Provenance.Source);
+        Assert.Contains(await audit.GetExecutionEventsAsync(tenant, scope.ExecutionId),
+            item => item.Kind == AuditEventKind.DataAccess);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FrameworkReasoningRejectsDelegatedOrMismatchedContextBeforeDispatch(bool foreignSubject)
+    {
+        var context = new TestDataContextProvider();
+        var delegated = await CreateFixture(dataContextProvider: context, delegationDepth: 1);
+        var options = new ProviderBackedAgentOptions("report-agent", AegisAgentRole.Conversation,
+            "test-provider", "test-model", "Instructions");
+        var request = new DataContextRequest(
+            new DataAccessScope(delegated.Scope.TenantId, delegated.Scope.SubjectId), [Guid.NewGuid()]);
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await new ProviderFrameworkReasoning(delegated.AgentFactory).InvokeAsync(options,
+                new AgentInvocationRequest(delegated.Scope.TenantId, delegated.Scope.ExecutionId,
+                    Guid.NewGuid(), "Goal", request)));
+        Assert.Null(context.LastRequest);
+        Assert.Equal(0, delegated.Provider.RequestCount);
+
+        var root = await CreateFixture(dataContextProvider: context);
+        var foreignScope = foreignSubject
+            ? new DataAccessScope(root.Scope.TenantId, "another-subject")
+            : new DataAccessScope(Guid.NewGuid(), root.Scope.SubjectId);
+        var foreignRequest = new DataContextRequest(foreignScope, [Guid.NewGuid()]);
+        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await new ProviderFrameworkReasoning(root.AgentFactory).InvokeAsync(options,
+                new AgentInvocationRequest(root.Scope.TenantId, root.Scope.ExecutionId,
+                    Guid.NewGuid(), "Goal", foreignRequest)));
+        Assert.Null(context.LastRequest);
+        Assert.Equal(0, root.Provider.RequestCount);
     }
 
     [Fact]
@@ -475,6 +579,18 @@ public sealed class ProviderFrameworkTests
             Guid tenantId,
             Guid executionId,
             CancellationToken cancellationToken = default) =>
+            inner.GetExecutionEventsAsync(tenantId, executionId, cancellationToken);
+    }
+
+    private sealed class FailDataAuditStore(IAuditEventStore inner) : IAuditEventStore
+    {
+        public ValueTask<AuditEvent> AppendAsync(AuditEvent auditEvent, CancellationToken cancellationToken = default) =>
+            auditEvent.Kind == AuditEventKind.DataAccess
+                ? ValueTask.FromException<AuditEvent>(new IOException("Data access audit is unavailable."))
+                : inner.AppendAsync(auditEvent, cancellationToken);
+
+        public ValueTask<IReadOnlyList<AuditEvent>> GetExecutionEventsAsync(
+            Guid tenantId, Guid executionId, CancellationToken cancellationToken = default) =>
             inner.GetExecutionEventsAsync(tenantId, executionId, cancellationToken);
     }
 

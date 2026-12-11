@@ -257,14 +257,18 @@ public sealed class SqlServerGoalWorkTests
             .ReplayAsync(tenant, operation);
         Assert.True(replay.IntegrityVerified);
         Assert.Equal(2, replay.Events.Count);
-        var claimed = await store.ClaimNextAsync("idempotency-cleanup", TimeSpan.FromSeconds(10));
-        Assert.NotNull(claimed);
-        Assert.Equal(attempts[0].WorkId, claimed!.WorkId);
-        Assert.True(await store.FailAsync(
-            claimed.WorkId,
-            claimed.LeaseToken!.Value,
-            "TestCleanup",
-            uncertain: false));
+        var outstanding = new HashSet<Guid> { attempts[0].WorkId, other.WorkId };
+        for (var index = 0; index < 2; index++)
+        {
+            var claimed = await store.ClaimNextAsync("idempotency-cleanup", TimeSpan.FromSeconds(10));
+            Assert.NotNull(claimed);
+            Assert.True(outstanding.Remove(claimed!.WorkId));
+            Assert.True(await store.FailAsync(
+                claimed.WorkId,
+                claimed.LeaseToken!.Value,
+                "TestCleanup",
+                uncertain: false));
+        }
     }
 
     [GoalWorkSqlServerFact]

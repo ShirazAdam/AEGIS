@@ -184,6 +184,7 @@ app.MapGet("/", () => "Hello World!");
 if (goalSubmissionEnabled)
 {
     _ = app.Services.GetRequiredService<IGoalResponseProtector>();
+    _ = app.Services.GetRequiredService<ExecutionScopeTicketService>();
     app.MapGoalSubmission();
 }
 app.Run();
