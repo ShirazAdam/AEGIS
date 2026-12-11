@@ -2,6 +2,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Aegis.DataContext\Aegis.DataContext.csproj" />
+    <ProjectReference Include="..\Aegis.Governance\Aegis.Governance.csproj" />
     <ProjectReference Include="..\Aegis.Core\Aegis.Core.csproj" />
     <ProjectReference Include="..\Aegis.Abstractions\Aegis.Abstractions.csproj" />
   </ItemGroup>

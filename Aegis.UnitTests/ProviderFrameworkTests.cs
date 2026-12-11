@@ -35,9 +35,13 @@ public sealed class ProviderFrameworkTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task FrameworkReasoningProjectsOnlyGovernedContextAndAuditsDataAccess(bool failDataAudit)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task FrameworkReasoningProjectsOnlyGovernedContextAndAuditsDataAccess(
+        bool failDataAudit,
+        bool delegated)
     {
         var tenant = Guid.NewGuid();
         var identity = new ExecutionIdentity(tenant, "subject", GovernanceActorKind.Human, "subject");
@@ -45,7 +49,7 @@ public sealed class ProviderFrameworkTests
         var source = new DataSourceReference("sql", "source", DataSourceKind.SqlServer);
         var provenance = new DataMetadataProvenance(source, DataMetadataMethod.NativeSchema, DateTimeOffset.UtcNow, 1);
         var visibleField = new DataField(tenant, assetId, Guid.NewGuid(), "visible", "text", DataClassification.Public, provenance);
-        var hiddenField = new DataField(tenant, assetId, Guid.NewGuid(), "hidden", "text", DataClassification.Confidential, provenance);
+        var hiddenField = new DataField(tenant, assetId, Guid.NewGuid(), "hidden", "text", DataClassification.Internal, provenance);
         var permissions = new[]
         {
             new GovernancePermission(GovernanceActions.InvokeAgent, GovernanceResourceKind.Agent, "report-agent"),
@@ -61,9 +65,10 @@ public sealed class ProviderFrameworkTests
             new GovernanceResourceBoundary(GovernanceResourceKind.DataField, $"{assetId:D}/{visibleField.Id:D}")
         };
         var grant = new ExecutionScopeGrant(identity, permissions: permissions, resourceBoundaries: boundaries,
+            maximumAgentDelegationDepth: delegated ? 1 : 0,
             maximumDataClassification: DataClassification.Internal);
-        var scope = await new ScopeManager(new FixedIdentityAccessor(identity), new FixedGrantResolver(grant))
-            .ResolveAsync(tenant, identity.SubjectId);
+        var scopeManager = new ScopeManager(new FixedIdentityAccessor(identity), new FixedGrantResolver(grant));
+        var scope = await scopeManager.ResolveAsync(tenant, identity.SubjectId);
         var scopes = new FixedExecutionScopeAccessor(scope);
         var audit = new InMemoryAuditEventStore();
         var rules = permissions.Select((permission, index) =>
@@ -81,7 +86,8 @@ public sealed class ProviderFrameworkTests
         var context = new MetadataDataContextProvider(catalogue, new GovernanceDataAuthorisation(scopes, authorisation, dataAudit));
         var provider = new TestExecutionProvider();
         var service = new ProviderExecutionService(new ProviderRegistry([provider]), scopes,
-            new GovernedOperationExecutor(authorisation, audit), audit, context);
+            new GovernedOperationExecutor(authorisation, audit), audit, context,
+            delegated ? new ProviderAgentDelegation(scopeManager) : null);
         var reasoning = new ProviderFrameworkReasoning(new ProviderBackedAgentFactory(service));
         var options = new ProviderBackedAgentOptions("report-agent", AegisAgentRole.Conversation,
             "test-provider", "test-model", "Instructions");
@@ -102,8 +108,11 @@ public sealed class ProviderFrameworkTests
         Assert.Equal(visibleField.Id, Assert.Single(projected.Fields).Id);
         Assert.Equal(1, provider.LastRequest.Context.OmittedFieldCount);
         Assert.Equal(source, projected.Provenance.Source);
-        Assert.Contains(await audit.GetExecutionEventsAsync(tenant, scope.ExecutionId),
-            item => item.Kind == AuditEventKind.DataAccess);
+        var dataAccessEvents = (await audit.GetExecutionEventsAsync(tenant, scope.ExecutionId))
+            .Where(item => item.Kind == AuditEventKind.DataAccess)
+            .ToArray();
+        Assert.NotEmpty(dataAccessEvents);
+        Assert.All(dataAccessEvents, item => Assert.Equal(delegated ? "report-agent" : identity.ActorId, item.ActorId));
     }
 
     [Theory]
@@ -117,10 +126,22 @@ public sealed class ProviderFrameworkTests
             "test-provider", "test-model", "Instructions");
         var request = new DataContextRequest(
             new DataAccessScope(delegated.Scope.TenantId, delegated.Scope.SubjectId), [Guid.NewGuid()]);
-        await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+        var unsupportedProvider = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
             await new ProviderFrameworkReasoning(delegated.AgentFactory).InvokeAsync(options,
                 new AgentInvocationRequest(delegated.Scope.TenantId, delegated.Scope.ExecutionId,
                     Guid.NewGuid(), "Goal", request)));
+        Assert.Contains("execution-scoped", unsupportedProvider.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Null(context.LastRequest);
+        Assert.Equal(0, delegated.Provider.RequestCount);
+
+        var foreignDelegatedScope = foreignSubject
+            ? new DataAccessScope(delegated.Scope.TenantId, "another-subject")
+            : new DataAccessScope(Guid.NewGuid(), delegated.Scope.SubjectId);
+        var delegatedScopeMismatch = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+            await new ProviderFrameworkReasoning(delegated.AgentFactory).InvokeAsync(options,
+                new AgentInvocationRequest(delegated.Scope.TenantId, delegated.Scope.ExecutionId,
+                    Guid.NewGuid(), "Goal", new DataContextRequest(foreignDelegatedScope, [Guid.NewGuid()]))));
+        Assert.Contains("must match", delegatedScopeMismatch.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Null(context.LastRequest);
         Assert.Equal(0, delegated.Provider.RequestCount);
 
@@ -135,6 +156,20 @@ public sealed class ProviderFrameworkTests
                     Guid.NewGuid(), "Goal", foreignRequest)));
         Assert.Null(context.LastRequest);
         Assert.Equal(0, root.Provider.RequestCount);
+    }
+
+    [Fact]
+    public async Task MetadataContextProviderRejectsMissingDelegatedScopeBeforeAuthorisation()
+    {
+        var provider = new MetadataDataContextProvider(
+            new InMemoryDataCatalogue(),
+            new UnusedDataAccessAuthoriser());
+        var request = new DataContextRequest(
+            new DataAccessScope(Guid.NewGuid(), "subject"),
+            [Guid.NewGuid()]);
+
+        await Assert.ThrowsAsync<ArgumentNullException>(async () =>
+            await provider.CreateContextAsync(request, null!));
     }
 
     [Fact]
@@ -638,5 +673,13 @@ public sealed class ProviderFrameworkTests
                 DateTimeOffset.UtcNow,
                 isComplete: false));
         }
+    }
+
+    private sealed class UnusedDataAccessAuthoriser : IDataAccessAuthoriser
+    {
+        public ValueTask<DataAuthorisationDecision> AuthoriseAsync(
+            DataAuthorisationRequest request,
+            CancellationToken cancellationToken = default) =>
+            throw new InvalidOperationException("A missing delegated scope must be rejected before authorisation.");
     }
 }

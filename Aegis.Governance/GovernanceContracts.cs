@@ -649,6 +649,22 @@ public interface IDataAuthorisation : IDataAccessAuthoriser
         CancellationToken cancellationToken = default);
 }
 
+public interface IExecutionScopedDataAccessAuthoriser : IDataAccessAuthoriser
+{
+    ValueTask<DataAuthorisationDecision> AuthoriseAsync(
+        DataAuthorisationRequest request,
+        ExecutionScope scope,
+        CancellationToken cancellationToken = default);
+}
+
+public interface IExecutionScopedDataContextProvider : IDataContextProvider
+{
+    ValueTask<DataContextDocument> CreateContextAsync(
+        DataContextRequest request,
+        ExecutionScope scope,
+        CancellationToken cancellationToken = default);
+}
+
 public interface IGovernedOperationExecutor
 {
     ValueTask<TResult> ExecuteAsync<TResult>(

@@ -216,12 +216,8 @@ public sealed class ProviderExecutionService
                 agentId,
                 async agentToken =>
                 {
-                    if (_scopeManager is not null && invocation.ContextRequest is not null)
-                    {
-                        throw new InvalidOperationException(
-                            "Data context is not supported by this delegated provider execution path.");
-                    }
-
+                    var requestedAssetIds = invocation.ContextRequest?.AssetIds.ToHashSet() ?? [];
+                    var isDelegated = _scopeManager is not null;
                     var agentScope = _scopeManager is null
                         ? scope
                         : _scopeManager.CreateAgentScope(scope, new AgentScopeDelegationRequest(
@@ -232,13 +228,19 @@ public sealed class ProviderExecutionService
                                  StringComparer.Ordinal.Equals(permission.ResourceId, agentId)) ||
                                 (permission.Action == GovernanceActions.SelectModel &&
                                  permission.ResourceKind == GovernanceResourceKind.Model &&
-                                 StringComparer.Ordinal.Equals(permission.ResourceId, providerModelId))),
+                                 StringComparer.Ordinal.Equals(permission.ResourceId, providerModelId)) ||
+                                IsRequestedDataContextPermission(permission, requestedAssetIds)),
                             resourceBoundaries: scope.ResourceBoundaries.Where(boundary =>
                                 (boundary.Kind == GovernanceResourceKind.Agent &&
                                  StringComparer.Ordinal.Equals(boundary.ResourceId, agentId)) ||
                                 (boundary.Kind == GovernanceResourceKind.Model &&
-                                 StringComparer.Ordinal.Equals(boundary.ResourceId, providerModelId)))));
-                    var context = await CreateContextAsync(invocation.ContextRequest, agentScope, agentToken);
+                                 StringComparer.Ordinal.Equals(boundary.ResourceId, providerModelId)) ||
+                                IsRequestedDataContextBoundary(boundary, requestedAssetIds)),
+                            maximumDataClassification: invocation.ContextRequest is null
+                                ? DataClassification.Public
+                                : scope.MaximumDataClassification));
+                    var context = await CreateContextAsync(
+                        invocation.ContextRequest, agentScope, isDelegated, agentToken);
                     var providerRequest = new ProviderExecutionRequest(
                         scope.TenantId,
                         scope.ExecutionId,
@@ -302,6 +304,7 @@ public sealed class ProviderExecutionService
     private async ValueTask<DataContextDocument?> CreateContextAsync(
         DataContextRequest? contextRequest,
         ExecutionScope scope,
+        bool isDelegated,
         CancellationToken cancellationToken)
     {
         if (contextRequest is null)
@@ -315,14 +318,75 @@ public sealed class ProviderExecutionService
                 "A data context provider must be registered before requesting contextual metadata.");
         }
 
-        if (contextRequest.Scope.TenantId != scope.TenantId ||
+        if (!scope.IsAuthenticated ||
+            contextRequest.Scope.TenantId != scope.TenantId ||
             !StringComparer.Ordinal.Equals(contextRequest.Scope.SubjectId, scope.SubjectId))
         {
             throw new InvalidOperationException(
                 "The data context request scope must match the authenticated execution subject and tenant.");
         }
 
+        if (isDelegated)
+        {
+            if (_dataContextProvider is not IExecutionScopedDataContextProvider scopedProvider)
+            {
+                throw new InvalidOperationException(
+                    "An execution-scoped data context provider is required for delegated context requests.");
+            }
+
+            return await scopedProvider.CreateContextAsync(contextRequest, scope, cancellationToken);
+        }
+
         return await _dataContextProvider.CreateContextAsync(contextRequest, cancellationToken);
+    }
+
+    private static bool IsRequestedDataContextPermission(
+        GovernancePermission permission,
+        IReadOnlySet<Guid> requestedAssetIds) =>
+        requestedAssetIds.Count > 0 &&
+        ((permission.Action == GovernanceActions.GenerateDataContext &&
+          permission.ResourceKind == GovernanceResourceKind.DataAsset &&
+          IsRequestedAssetId(permission.ResourceId, requestedAssetIds)) ||
+         (permission.Action == GovernanceActions.ReadDataField &&
+          permission.ResourceKind == GovernanceResourceKind.DataField &&
+          IsRequestedFieldId(permission.ResourceId, requestedAssetIds)));
+
+    private static bool IsRequestedDataContextBoundary(
+        GovernanceResourceBoundary boundary,
+        IReadOnlySet<Guid> requestedAssetIds) =>
+        requestedAssetIds.Count > 0 &&
+        ((boundary.Kind == GovernanceResourceKind.DataAsset &&
+          IsRequestedAssetId(boundary.ResourceId, requestedAssetIds)) ||
+         (boundary.Kind == GovernanceResourceKind.DataField &&
+          IsRequestedFieldId(boundary.ResourceId, requestedAssetIds)));
+
+    private static bool IsRequestedAssetId(string? resourceId, IReadOnlySet<Guid> requestedAssetIds) =>
+        resourceId is not null &&
+        Guid.TryParseExact(resourceId, "D", out var assetId) &&
+        assetId != Guid.Empty &&
+        requestedAssetIds.Contains(assetId) &&
+        StringComparer.Ordinal.Equals(resourceId, assetId.ToString("D"));
+
+    private static bool IsRequestedFieldId(string? resourceId, IReadOnlySet<Guid> requestedAssetIds)
+    {
+        if (resourceId is null)
+        {
+            return false;
+        }
+
+        var separator = resourceId.IndexOf('/');
+        if (separator <= 0 ||
+            !Guid.TryParseExact(resourceId.AsSpan(0, separator), "D", out var assetId) ||
+            assetId == Guid.Empty ||
+            !requestedAssetIds.Contains(assetId) ||
+            !StringComparer.Ordinal.Equals(resourceId[..separator], assetId.ToString("D")) ||
+            !Guid.TryParseExact(resourceId.AsSpan(separator + 1), "D", out var fieldId) ||
+            fieldId == Guid.Empty)
+        {
+            return false;
+        }
+
+        return StringComparer.Ordinal.Equals(resourceId[(separator + 1)..], fieldId.ToString("D"));
     }
 
     private async ValueTask<ProviderExecutionResponse> ExecuteRegisteredProviderAsync(
