@@ -6,6 +6,8 @@ ALTER TABLE dbo.ExecutionGraphOutbox ADD
     AttemptCount bigint NOT NULL CONSTRAINT DF_ExecutionGraphOutbox_AttemptCount DEFAULT (0),
     DeliveredAt datetimeoffset(7) NULL;
 
+GO
+
 ALTER TABLE dbo.ExecutionGraphOutbox ADD CONSTRAINT CK_ExecutionGraphOutbox_Lease CHECK
     ((LeaseOwner IS NULL AND LeaseToken IS NULL AND LeaseUntil IS NULL)
      OR (LeaseOwner IS NOT NULL AND LeaseToken IS NOT NULL AND LeaseUntil IS NOT NULL));

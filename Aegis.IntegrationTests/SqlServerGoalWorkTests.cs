@@ -128,7 +128,7 @@ public sealed class SqlServerGoalWorkTests
             BEGIN
                 SET NOCOUNT ON;
                 IF EXISTS (SELECT 1 FROM inserted WHERE EventId = '{eventId:D}')
-                    ;THROW 51020, 'Injected completion audit failure.', 1;
+                    THROW 51020, 'Injected completion audit failure.', 1;
             END;
             """, connection))
         {
@@ -169,7 +169,7 @@ public sealed class SqlServerGoalWorkTests
             BEGIN
                 SET NOCOUNT ON;
                 IF EXISTS (SELECT 1 FROM inserted WHERE EventId = '{eventId:D}')
-                    ;THROW 51020, 'Injected lease audit failure.', 1;
+                    THROW 51020, 'Injected lease audit failure.', 1;
             END;
             """, connection))
         {
@@ -209,7 +209,7 @@ public sealed class SqlServerGoalWorkTests
             BEGIN
                 SET NOCOUNT ON;
                 IF EXISTS (SELECT 1 FROM inserted WHERE TenantId = '{submission.TenantId:D}')
-                    ;THROW 51020, 'Injected audit failure.', 1;
+                    THROW 51020, 'Injected audit failure.', 1;
             END;
             """, connection))
         {
