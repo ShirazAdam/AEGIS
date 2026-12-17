@@ -1,14 +1,14 @@
 using System.Collections.ObjectModel;
 using Aegis.DataContext;
 using Aegis.Models;
+using Amazon;
 using Microsoft.Extensions.Configuration;
 
 namespace Aegis.Providers;
 
 /// <summary>
 /// The kind of model service behind a roster provider. Each kind maps to exactly one adapter in
-/// <see cref="ModelRosterServiceCollectionExtensions"/>; a future kind (for example AWS Bedrock Converse)
-/// adds an enum value, its endpoint/authentication rules here and its adapter there.
+/// <see cref="ModelRosterServiceCollectionExtensions"/>.
 /// </summary>
 public enum ModelProviderKind
 {
@@ -16,7 +16,10 @@ public enum ModelProviderKind
     Local,
 
     /// <summary>A Microsoft Foundry / Azure OpenAI OpenAI-compatible HTTPS endpoint.</summary>
-    Foundry
+    Foundry,
+
+    /// <summary>A text model on Amazon Bedrock Runtime's Converse API.</summary>
+    Bedrock
 }
 
 public sealed class ModelRosterOptions
@@ -39,6 +42,8 @@ public sealed class ModelRosterProviderOptions
     public string? AuthMode { get; set; }
     public string? CredentialReference { get; set; }
     public string? ApiVersion { get; set; }
+    public string? Region { get; set; }
+    public int? MaxOutputTokens { get; set; }
     public int? TimeoutSeconds { get; set; }
     public List<ModelRosterModelOptions> Models { get; set; } = [];
 }
@@ -71,12 +76,14 @@ public sealed class ModelRosterCostOptions
 public sealed record ModelRosterProvider(
     string Id,
     ModelProviderKind Kind,
-    Uri Endpoint,
-    ModelProviderAuthMode AuthMode,
+    Uri? Endpoint,
+    ModelProviderAuthMode? AuthMode,
     string? CredentialReference,
     string? ApiVersion,
     int TimeoutSeconds,
-    IReadOnlyList<string> ModelIds);
+    IReadOnlyList<string> ModelIds,
+    string? Region = null,
+    int? MaxOutputTokens = null);
 
 public sealed record ModelRosterModel(
     string ProviderId,
@@ -107,7 +114,10 @@ public sealed class ModelRoster
     public const int MaximumRoutesPerRole = 32;
 
     private static readonly string[] InlineSecretKeys =
-        ["ApiKey", "Key", "Secret", "ClientSecret", "Password", "Token", "Credential", "ConnectionString"];
+        ["ApiKey", "Key", "Secret", "ClientSecret", "Password", "Token", "Credential", "ConnectionString",
+         "AccessKey", "AccessKeyId", "SecretKey", "SecretAccessKey", "SessionToken",
+         "AwsAccessKeyId", "AwsSecretAccessKey", "AwsSessionToken",
+         "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_BEARER_TOKEN_BEDROCK"];
 
     private readonly IReadOnlyDictionary<string, ModelRosterRole> _roles;
 
@@ -204,31 +214,62 @@ public sealed class ModelRoster
             }
 
             var kind = ParseEnum<ModelProviderKind>(provider.Kind, $"provider '{providerId}' Kind");
-            var authMode = ParseEnum<ModelProviderAuthMode>(provider.AuthMode, $"provider '{providerId}' AuthMode");
-            var endpoint = Endpoint(provider.Endpoint, providerId, kind);
-            if (kind == ModelProviderKind.Foundry && authMode == ModelProviderAuthMode.None)
-            {
-                throw Invalid($"Foundry provider '{providerId}' requires Bearer or ApiKeyHeader authentication.");
-            }
-
+            ModelProviderAuthMode? authMode = null;
+            Uri? endpoint = null;
             string? credentialReference = null;
-            if (authMode == ModelProviderAuthMode.None)
+            if (kind == ModelProviderKind.Bedrock)
             {
-                if (!string.IsNullOrEmpty(provider.CredentialReference))
+                if (provider.Endpoint is not null || provider.AuthMode is not null ||
+                    provider.CredentialReference is not null || provider.ApiVersion is not null)
                 {
-                    throw Invalid($"Provider '{providerId}' uses no authentication and must not set CredentialReference.");
+                    throw Invalid($"Bedrock provider '{providerId}' uses the AWS SDK credential chain and regional endpoint; " +
+                                  "do not set Endpoint, AuthMode, CredentialReference or ApiVersion.");
+                }
+
+                if (!RegionEndpoint.EnumerableAllRegions.Any(region =>
+                    StringComparer.Ordinal.Equals(region.SystemName, provider.Region)))
+                {
+                    throw Invalid($"Bedrock provider '{providerId}' requires an AWS Region known to the installed SDK.");
+                }
+
+                if (provider.MaxOutputTokens is not >= 1 or > BedrockProvider.MaximumOutputTokens)
+                {
+                    throw Invalid($"Bedrock provider '{providerId}' MaxOutputTokens must be between 1 and " +
+                                  $"{BedrockProvider.MaximumOutputTokens}.");
                 }
             }
             else
             {
-                credentialReference = CredentialReference(provider.CredentialReference, providerId);
-            }
+                if (provider.Region is not null || provider.MaxOutputTokens is not null)
+                {
+                    throw Invalid($"Provider '{providerId}' can set Region and MaxOutputTokens only for Bedrock.");
+                }
 
-            if (provider.ApiVersion is not null &&
-                (provider.ApiVersion.Length is 0 or > 64 ||
-                 !provider.ApiVersion.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '.')))
-            {
-                throw Invalid($"Provider '{providerId}' has an invalid ApiVersion.");
+                authMode = ParseEnum<ModelProviderAuthMode>(provider.AuthMode, $"provider '{providerId}' AuthMode");
+                endpoint = Endpoint(provider.Endpoint, providerId, kind);
+                if (kind == ModelProviderKind.Foundry && authMode == ModelProviderAuthMode.None)
+                {
+                    throw Invalid($"Foundry provider '{providerId}' requires Bearer or ApiKeyHeader authentication.");
+                }
+
+                if (authMode == ModelProviderAuthMode.None)
+                {
+                    if (!string.IsNullOrEmpty(provider.CredentialReference))
+                    {
+                        throw Invalid($"Provider '{providerId}' uses no authentication and must not set CredentialReference.");
+                    }
+                }
+                else
+                {
+                    credentialReference = CredentialReference(provider.CredentialReference, providerId);
+                }
+
+                if (provider.ApiVersion is not null &&
+                    (provider.ApiVersion.Length is 0 or > 64 ||
+                     !provider.ApiVersion.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '.')))
+                {
+                    throw Invalid($"Provider '{providerId}' has an invalid ApiVersion.");
+                }
             }
 
             var timeout = provider.TimeoutSeconds ?? 90;
@@ -246,7 +287,7 @@ public sealed class ModelRoster
             var modelIds = new List<string>();
             foreach (var model in modelOptions)
             {
-                var parsed = Model(model, providerId, roleNames);
+                var parsed = Model(model, providerId, kind, roleNames);
                 if (!models.TryAdd(parsed.RouteId, parsed))
                 {
                     throw Invalid($"Model '{parsed.RouteId}' is configured more than once.");
@@ -263,7 +304,9 @@ public sealed class ModelRoster
                 credentialReference,
                 provider.ApiVersion,
                 timeout,
-                modelIds.AsReadOnly()));
+                modelIds.AsReadOnly(),
+                provider.Region,
+                provider.MaxOutputTokens));
         }
 
         if (models.Count > MaximumModels)
@@ -329,6 +372,7 @@ public sealed class ModelRoster
     private static ModelRosterModel Model(
         ModelRosterModelOptions? model,
         string providerId,
+        ModelProviderKind providerKind,
         IReadOnlySet<string> roleNames)
     {
         if (model is null)
@@ -338,6 +382,13 @@ public sealed class ModelRoster
 
         var modelId = Identifier(model.Id, $"model Id under provider '{providerId}'", 191, allowSlash: true);
         var routeId = $"{providerId}/{modelId}";
+        if (providerKind == ModelProviderKind.Bedrock &&
+            (model.SupportsTools is true ||
+             (modelId.StartsWith("arn:", StringComparison.Ordinal) && modelId.Contains(":prompt/", StringComparison.Ordinal))))
+        {
+            throw Invalid($"Bedrock model '{routeId}' must be an ordinary text model; tools and managed prompt ARNs are not supported.");
+        }
+
         var roles = new List<string>();
         foreach (var role in model.Roles ?? [])
         {
@@ -392,7 +443,7 @@ public sealed class ModelRoster
                 model.LatencyMilliseconds,
                 model.ContextWindowTokens,
                 model.ReasoningQuality,
-                model.SupportsTools,
+                providerKind == ModelProviderKind.Bedrock ? false : model.SupportsTools,
                 model.CodeGenerationQuality,
                 model.EvidenceSource,
                 model.EvidenceObservedAt);

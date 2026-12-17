@@ -1,5 +1,7 @@
 using Aegis.Agents;
 using Aegis.Governance;
+using Amazon;
+using Amazon.BedrockRuntime;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -14,8 +16,8 @@ public static class ModelRosterServiceCollectionExtensions
     public static string HttpClientName(string providerId) => HttpClientNamePrefix + providerId;
 
     /// <summary>
-    /// Validates <c>Aegis:ModelRoster</c>, resolves each provider's credential reference from configuration
-    /// (environment variables or a configured secret store) and registers one adapter per provider, the roster,
+    /// Validates <c>Aegis:ModelRoster</c>, resolves HTTP provider credential references from configuration
+    /// and registers one adapter per provider, the roster,
     /// the capability router over the roster's operator-supplied facts and the role router/executor.
     /// Configuration errors, including unresolved credentials, fail at registration.
     /// </summary>
@@ -26,6 +28,29 @@ public static class ModelRosterServiceCollectionExtensions
         var roster = ModelRoster.FromConfiguration(configuration);
         foreach (var provider in roster.Providers)
         {
+            if (provider.Kind == ModelProviderKind.Bedrock)
+            {
+                services.AddKeyedSingleton<IAmazonBedrockRuntime>(provider.Id, (_, _) =>
+                    new AmazonBedrockRuntimeClient(new AmazonBedrockRuntimeConfig
+                    {
+                        RegionEndpoint = RegionEndpoint.GetBySystemName(provider.Region!),
+                        AuthSchemePreference = ["sigv4"],
+                        IgnoreConfiguredEndpointUrls = true,
+                        AllowAutoRedirect = false,
+                        MaxErrorRetry = 0,
+                        MaxStaleConnectionRetries = 0,
+                        DisableClockSkewCorrection = true,
+                        DisableLogging = true
+                    }));
+                services.AddSingleton<IExecutionProvider>(serviceProvider => new BedrockProvider(
+                    serviceProvider.GetRequiredKeyedService<IAmazonBedrockRuntime>(provider.Id),
+                    provider.Id,
+                    provider.ModelIds,
+                    provider.MaxOutputTokens!.Value,
+                    provider.TimeoutSeconds));
+                continue;
+            }
+
             var credential = ResolveCredential(provider, configuration);
             services.AddHttpClient(HttpClientName(provider.Id))
                 .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
@@ -62,7 +87,6 @@ public static class ModelRosterServiceCollectionExtensions
         return credential;
     }
 
-    // One adapter per provider kind. A new kind (for example AWS Bedrock Converse) adds its adapter here.
     private static IExecutionProvider CreateAdapter(
         ModelRosterProvider provider,
         string? credential,
@@ -74,9 +98,9 @@ public static class ModelRosterServiceCollectionExtensions
                 Options.Create(new OpenAiCompatibleProviderOptions
                 {
                     ProviderId = provider.Id,
-                    Endpoint = provider.Endpoint.AbsoluteUri,
+                    Endpoint = provider.Endpoint!.AbsoluteUri,
                     ApiKey = credential ?? string.Empty,
-                    AuthMode = provider.AuthMode,
+                    AuthMode = provider.AuthMode!.Value,
                     ApiVersion = provider.ApiVersion,
                     ModelIds = provider.ModelIds.ToArray(),
                     TimeoutSeconds = provider.TimeoutSeconds

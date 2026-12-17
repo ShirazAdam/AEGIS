@@ -214,6 +214,7 @@ public sealed record ProviderExecutionResponse
     public ProviderExecutionOutcome Outcome { get; }
     public string? Output { get; }
     public string? ErrorCode { get; }
+    public string? StopReason { get; }
     public ProviderUsage? Usage { get; }
     public ProviderCost Cost { get; }
 
@@ -225,7 +226,8 @@ public sealed record ProviderExecutionResponse
         string? output = null,
         string? errorCode = null,
         ProviderUsage? usage = null,
-        string? providerRequestId = null)
+        string? providerRequestId = null,
+        string? stopReason = null)
     {
         if (operationId == Guid.Empty)
         {
@@ -261,6 +263,11 @@ public sealed record ProviderExecutionResponse
             ProviderValidation.Identifier(errorCode, nameof(errorCode), 128);
         }
 
+        if (stopReason is not null)
+        {
+            ProviderValidation.Identifier(stopReason, nameof(stopReason), 128);
+        }
+
         if (providerRequestId is { Length: > 256 } || providerRequestId?.Any(char.IsControl) == true)
         {
             throw new ArgumentException(
@@ -274,6 +281,7 @@ public sealed record ProviderExecutionResponse
         Outcome = outcome;
         Output = output;
         ErrorCode = errorCode;
+        StopReason = stopReason;
         Usage = usage;
         Cost = cost;
     }

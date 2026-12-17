@@ -478,8 +478,8 @@ public sealed class ModelRosterTests
         return new OpenAiCompatibleProvider(new HttpClient(handler), Options.Create(new OpenAiCompatibleProviderOptions
         {
             ProviderId = provider.Id,
-            Endpoint = provider.Endpoint.AbsoluteUri,
-            AuthMode = provider.AuthMode,
+            Endpoint = provider.Endpoint!.AbsoluteUri,
+            AuthMode = provider.AuthMode!.Value,
             ApiKey = credential ?? string.Empty,
             ModelIds = provider.ModelIds.ToArray()
         }));
