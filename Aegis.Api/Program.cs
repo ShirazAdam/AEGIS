@@ -119,6 +119,23 @@ if (!string.IsNullOrWhiteSpace(connectionString))
     builder.Services.AddSingleton<GoalResponseService>();
 }
 
+if (builder.Configuration.GetValue<bool>("Aegis:GraphOutbox:Enabled"))
+{
+    if (string.IsNullOrWhiteSpace(connectionString))
+    {
+        throw new InvalidOperationException(
+            "Set ConnectionStrings:ExecutionGraph before enabling graph outbox delivery.");
+    }
+
+    if (!builder.Services.Any(descriptor => descriptor.ServiceType == typeof(IGraphOutboxSink)))
+    {
+        throw new InvalidOperationException(
+            "Register an IGraphOutboxSink implementation before enabling graph outbox delivery.");
+    }
+
+    builder.Services.AddHostedService<GraphOutboxBackgroundService>();
+}
+
 var modelProviderSection = builder.Configuration.GetSection("Aegis:ModelProvider");
 if (modelProviderSection.Exists())
 {
