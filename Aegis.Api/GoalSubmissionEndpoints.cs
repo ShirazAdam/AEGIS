@@ -1,3 +1,4 @@
+using Aegis.Audit;
 using Aegis.Governance;
 using Aegis.Orchestration;
 using Microsoft.AspNetCore.Authorization;
@@ -8,6 +9,10 @@ public sealed record SubmitGoalRequest(string Goal);
 
 public static class GoalSubmissionEndpoints
 {
+    // Rejections occur before a tenant, execution or actor can be trusted.
+    private static readonly Guid RejectionAuditTenantId = new("acdf0d2b-6e9a-4bfc-a0aa-cab9fcbaa541");
+    private static readonly Guid RejectionAuditExecutionId = new("6aa4b6d6-14e9-4c15-850c-ad435a9ac876");
+
     public static void MapGoalSubmission(this WebApplication app)
     {
         ArgumentNullException.ThrowIfNull(app);
@@ -16,7 +21,8 @@ public static class GoalSubmissionEndpoints
                 async (
                     SubmitGoalRequest request,
                     HttpContext httpContext,
-                    ITrustedExecutionIdentityAccessor identityAccessor,
+                    ExecutionIdentityAccessor identityAccessor,
+                    IAuditEventStore audit,
                     IScopeManager scopeManager,
                     ExecutionScopeContext scopeContext,
                     GoalSubmissionService submissions,
@@ -29,7 +35,7 @@ public static class GoalSubmissionEndpoints
                         return Results.BadRequest(new { error = "Goal text must contain between 1 and 16384 characters." });
                     }
 
-                    var identity = await identityAccessor.GetCurrentIdentityAsync(cancellationToken);
+                    var identity = await ResolveIdentityAsync(identityAccessor, audit, "goal.submit", cancellationToken);
                     if (identity is null)
                     {
                         return Results.Unauthorized();
@@ -69,7 +75,8 @@ public static class GoalSubmissionEndpoints
                 async (
                     Guid executionId,
                     HttpContext httpContext,
-                    ITrustedExecutionIdentityAccessor identityAccessor,
+                    ExecutionIdentityAccessor identityAccessor,
+                    IAuditEventStore audit,
                     IScopeManager scopeManager,
                     ExecutionScopeContext scopeContext,
                     GoalResponseService responses,
@@ -80,7 +87,7 @@ public static class GoalSubmissionEndpoints
                         return Results.BadRequest();
                     }
 
-                    var identity = await identityAccessor.GetCurrentIdentityAsync(cancellationToken);
+                    var identity = await ResolveIdentityAsync(identityAccessor, audit, "goal.response", cancellationToken);
                     if (identity is null)
                     {
                         return Results.Unauthorized();
@@ -101,5 +108,32 @@ public static class GoalSubmissionEndpoints
                     }
                 })
             .RequireAuthorization();
+    }
+
+    private static async ValueTask<ExecutionIdentity?> ResolveIdentityAsync(
+        ExecutionIdentityAccessor identityAccessor,
+        IAuditEventStore audit,
+        string operation,
+        CancellationToken cancellationToken)
+    {
+        var (identity, rejection) = identityAccessor.GetCurrentIdentity(cancellationToken);
+        if (rejection is { } reason)
+        {
+            await audit.AppendAsync(AuditEvent.CreateObserved(
+                Guid.NewGuid(),
+                RejectionAuditTenantId,
+                RejectionAuditExecutionId,
+                AuditEventKind.Governance,
+                "ExecutionIdentityRejected",
+                "unverified",
+                DateTimeOffset.UtcNow,
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["operation"] = operation,
+                    ["reasonCode"] = reason.ToString()
+                }), cancellationToken);
+        }
+
+        return identity;
     }
 }

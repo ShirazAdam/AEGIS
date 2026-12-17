@@ -26,34 +26,52 @@ public sealed class ExecutionIdentityAccessor : ITrustedExecutionIdentityAccesso
     }
 
     public ValueTask<ExecutionIdentity?> GetCurrentIdentityAsync(
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        ValueTask.FromResult(GetCurrentIdentity(cancellationToken).Identity);
+
+    internal (ExecutionIdentity? Identity, ExecutionIdentityRejection? Rejection) GetCurrentIdentity(
+        CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (_ambientIdentity.Value is { } ambient)
         {
-            return ValueTask.FromResult<ExecutionIdentity?>(ambient);
+            return (ambient, null);
         }
 
         var principal = _httpContextAccessor.HttpContext?.User;
         if (principal?.Identity?.IsAuthenticated != true)
         {
-            return ValueTask.FromResult<ExecutionIdentity?>(null);
+            return (null, null);
         }
 
         var tenantValues = principal.FindAll(_tenantClaim).Select(claim => claim.Value).ToArray();
-        var subjectValues = principal.FindAll(_subjectClaim).Select(claim => claim.Value).ToArray();
-        if (tenantValues.Length != 1 ||
-            subjectValues.Length != 1 ||
-            !Guid.TryParse(tenantValues[0], out var tenantId) ||
-            tenantId == Guid.Empty ||
-            string.IsNullOrWhiteSpace(subjectValues[0]) ||
-            subjectValues[0].Length > 256)
+        if (tenantValues.Length != 1)
         {
-            return ValueTask.FromResult<ExecutionIdentity?>(null);
+            return (null, tenantValues.Length == 0
+                ? ExecutionIdentityRejection.MissingTenantClaim
+                : ExecutionIdentityRejection.DuplicateTenantClaim);
         }
 
-        return ValueTask.FromResult<ExecutionIdentity?>(
-            new ExecutionIdentity(tenantId, subjectValues[0], GovernanceActorKind.Human, subjectValues[0]));
+        if (!Guid.TryParse(tenantValues[0], out var tenantId) || tenantId == Guid.Empty)
+        {
+            return (null, ExecutionIdentityRejection.InvalidTenantClaim);
+        }
+
+        var subjectValues = principal.FindAll(_subjectClaim).Select(claim => claim.Value).ToArray();
+        if (subjectValues.Length != 1)
+        {
+            return (null, subjectValues.Length == 0
+                ? ExecutionIdentityRejection.MissingSubjectClaim
+                : ExecutionIdentityRejection.DuplicateSubjectClaim);
+        }
+
+        var subject = subjectValues[0];
+        if (string.IsNullOrWhiteSpace(subject) || subject.Length > 256)
+        {
+            return (null, ExecutionIdentityRejection.InvalidSubjectClaim);
+        }
+
+        return (new ExecutionIdentity(tenantId, subject, GovernanceActorKind.Human, subject), null);
     }
 
     public IDisposable Enter(ExecutionIdentity identity)
@@ -79,6 +97,16 @@ public sealed class ExecutionIdentityAccessor : ITrustedExecutionIdentityAccesso
             _disposed = true;
         }
     }
+}
+
+internal enum ExecutionIdentityRejection
+{
+    MissingTenantClaim,
+    DuplicateTenantClaim,
+    InvalidTenantClaim,
+    MissingSubjectClaim,
+    DuplicateSubjectClaim,
+    InvalidSubjectClaim
 }
 
 public sealed class ConfiguredExecutionGrants : IExecutionScopeGrantResolver, IPolicyEngine
