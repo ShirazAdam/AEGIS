@@ -1,4 +1,6 @@
+using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -7,6 +9,21 @@ using Microsoft.Extensions.Options;
 
 namespace Aegis.Providers;
 
+/// <summary>
+/// How the OpenAI-compatible adapter presents its credential to the endpoint.
+/// </summary>
+public enum ModelProviderAuthMode
+{
+    /// <summary><c>Authorization: Bearer &lt;credential&gt;</c> (OpenAI and most compatible servers).</summary>
+    Bearer,
+
+    /// <summary><c>api-key: &lt;credential&gt;</c> (Microsoft Foundry / Azure OpenAI key authentication).</summary>
+    ApiKeyHeader,
+
+    /// <summary>No credential; permitted only for loopback endpoints such as local model servers.</summary>
+    None
+}
+
 public sealed class OpenAiCompatibleProviderOptions
 {
     public string Endpoint { get; set; } = string.Empty;
@@ -14,14 +31,23 @@ public sealed class OpenAiCompatibleProviderOptions
     public string ProviderId { get; set; } = "openai-compatible";
     public string[] ModelIds { get; set; } = [];
     public int TimeoutSeconds { get; set; } = 90;
+    public ModelProviderAuthMode AuthMode { get; set; } = ModelProviderAuthMode.Bearer;
+    public string? ApiVersion { get; set; }
 }
 
 public sealed class OpenAiCompatibleProvider : IExecutionProvider
 {
+    /// <summary>The endpoint could not be reached before any request was sent.</summary>
+    public const string ProviderUnreachableErrorCode = "ProviderUnreachable";
+
+    /// <summary>The endpoint explicitly refused the credential (HTTP 401 or 403).</summary>
+    public const string ProviderAuthenticationRejectedErrorCode = "ProviderAuthenticationRejected";
+
     private const int MaximumResponseBytes = 4 * 1024 * 1024;
     private readonly HttpClient _httpClient;
     private readonly Uri _endpoint;
     private readonly string _apiKey;
+    private readonly ModelProviderAuthMode _authMode;
 
     public OpenAiCompatibleProvider(
         HttpClient httpClient,
@@ -39,11 +65,26 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
                 "The OpenAI-compatible endpoint must be an HTTPS URL (HTTP is permitted only for loopback development).");
         }
 
-        if (string.IsNullOrWhiteSpace(value.ApiKey) ||
-            value.ApiKey.Any(char.IsControl) ||
+        if (!Enum.IsDefined(value.AuthMode) ||
+            (value.AuthMode == ModelProviderAuthMode.None
+                ? !string.IsNullOrEmpty(value.ApiKey) || !endpoint.IsLoopback
+                : string.IsNullOrWhiteSpace(value.ApiKey) || value.ApiKey.Any(char.IsControl)) ||
             value.TimeoutSeconds is < 1 or > 600)
         {
-            throw new InvalidOperationException("The OpenAI-compatible API key and timeout configuration are invalid.");
+            throw new InvalidOperationException(
+                "The OpenAI-compatible authentication mode, API key and timeout configuration are invalid " +
+                "(unauthenticated access is permitted only for loopback endpoints).");
+        }
+
+        if (value.ApiVersion is not null)
+        {
+            if (!IsValidApiVersion(value.ApiVersion) || !string.IsNullOrEmpty(endpoint.Query))
+            {
+                throw new InvalidOperationException(
+                    "The API version must be a bounded token and the endpoint must not already contain a query string.");
+            }
+
+            endpoint = new UriBuilder(endpoint) { Query = $"api-version={Uri.EscapeDataString(value.ApiVersion)}" }.Uri;
         }
 
         ProviderId = ProviderRegistry.ValidateIdentifier(value.ProviderId, 64);
@@ -55,6 +96,7 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
             ProviderCostReporting.None);
         _endpoint = endpoint;
         _apiKey = value.ApiKey;
+        _authMode = value.AuthMode;
         _httpClient.Timeout = TimeSpan.FromSeconds(value.TimeoutSeconds);
     }
 
@@ -80,7 +122,16 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
         }
 
         using var message = new HttpRequestMessage(HttpMethod.Post, _endpoint);
-        message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
+        switch (_authMode)
+        {
+            case ModelProviderAuthMode.Bearer:
+                message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
+                break;
+            case ModelProviderAuthMode.ApiKeyHeader:
+                message.Headers.TryAddWithoutValidation("api-key", _apiKey);
+                break;
+        }
+
         message.Headers.TryAddWithoutValidation("Idempotency-Key", request.OperationId.ToString("D"));
         message.Content = new StringContent(
             JsonSerializer.Serialize(new
@@ -95,10 +146,37 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
             Encoding.UTF8,
             "application/json");
 
-        using var response = await _httpClient.SendAsync(
-            message,
-            HttpCompletionOption.ResponseHeadersRead,
-            cancellationToken);
+        HttpResponseMessage sent;
+        try
+        {
+            sent = await _httpClient.SendAsync(
+                message,
+                HttpCompletionOption.ResponseHeadersRead,
+                cancellationToken);
+        }
+        catch (HttpRequestException exception) when (IsDefinitelyNotSent(exception))
+        {
+            return new ProviderExecutionResponse(
+                request.OperationId,
+                ProviderId,
+                ProviderExecutionOutcome.Rejected,
+                ProviderCost.Unknown,
+                errorCode: ProviderUnreachableErrorCode);
+        }
+
+        using var response = sent;
+        if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+        {
+            // An explicit credential refusal: the endpoint did not execute the model request.
+            return new ProviderExecutionResponse(
+                request.OperationId,
+                ProviderId,
+                ProviderExecutionOutcome.Rejected,
+                ProviderCost.Unknown,
+                errorCode: ProviderAuthenticationRejectedErrorCode,
+                providerRequestId: GetRequestId(response));
+        }
+
         if (!response.IsSuccessStatusCode)
         {
             return new ProviderExecutionResponse(
@@ -140,6 +218,26 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
             usage: usage,
             providerRequestId: GetRequestId(response));
     }
+
+    /// <summary>
+    /// Only name-resolution failures and refused/unreachable connections are treated as definitely not sent.
+    /// Every other transport failure (timeouts, resets, TLS or proxy errors, truncated responses) is uncertain.
+    /// </summary>
+    private static bool IsDefinitelyNotSent(HttpRequestException exception) =>
+        exception.HttpRequestError == HttpRequestError.NameResolutionError ||
+        (exception.HttpRequestError == HttpRequestError.ConnectionError &&
+         exception.InnerException is SocketException
+         {
+             SocketErrorCode: SocketError.ConnectionRefused or
+                 SocketError.HostNotFound or
+                 SocketError.HostUnreachable or
+                 SocketError.NetworkUnreachable or
+                 SocketError.AddressNotAvailable
+         });
+
+    private static bool IsValidApiVersion(string value) =>
+        value.Length is > 0 and <= 64 &&
+        value.All(character => char.IsAsciiLetterOrDigit(character) || character is '-' or '.');
 
     private static long? ReadNonNegativeInt64(JsonElement value, string name)
     {

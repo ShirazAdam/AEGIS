@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using Aegis.Agents;
@@ -84,6 +85,87 @@ public sealed class OpenAiCompatibleProviderTests
             new OpenAiCompatibleProvider(new HttpClient(new RecordingHandler(HttpStatusCode.OK, "{}")), options));
     }
 
+    [Fact]
+    public async Task ApiKeyHeaderModeSendsAzureStyleHeaderAndApiVersion()
+    {
+        var handler = new RecordingHandler(HttpStatusCode.OK, """{"choices":[{"message":{"content":"answer"}}]}""");
+        var provider = new OpenAiCompatibleProvider(new HttpClient(handler), Options.Create(new OpenAiCompatibleProviderOptions
+        {
+            Endpoint = "https://foundry.example.test/openai/deployments/test-model/chat/completions",
+            ApiKey = "foundry-secret",
+            AuthMode = ModelProviderAuthMode.ApiKeyHeader,
+            ApiVersion = "2024-10-21",
+            ModelIds = ["test-model"]
+        }));
+
+        await provider.ExecuteAsync(CreateRequest());
+
+        Assert.Null(handler.Scheme);
+        Assert.Equal("foundry-secret", handler.ApiKeyHeader);
+        Assert.Equal("?api-version=2024-10-21", handler.RequestUri!.Query);
+        Assert.DoesNotContain("foundry-secret", handler.Body);
+    }
+
+    [Fact]
+    public async Task UnauthenticatedModeIsLoopbackOnlyAndSendsNoCredential()
+    {
+        var handler = new RecordingHandler(HttpStatusCode.OK, """{"choices":[{"message":{"content":"answer"}}]}""");
+        var provider = new OpenAiCompatibleProvider(new HttpClient(handler), Options.Create(new OpenAiCompatibleProviderOptions
+        {
+            Endpoint = "http://127.0.0.1:11434/v1/chat/completions",
+            AuthMode = ModelProviderAuthMode.None,
+            ModelIds = ["test-model"]
+        }));
+
+        await provider.ExecuteAsync(CreateRequest());
+
+        Assert.Null(handler.Scheme);
+        Assert.Null(handler.ApiKeyHeader);
+        Assert.Throws<InvalidOperationException>(() => new OpenAiCompatibleProvider(
+            new HttpClient(handler),
+            Options.Create(new OpenAiCompatibleProviderOptions
+            {
+                Endpoint = "https://remote.example.test/chat",
+                AuthMode = ModelProviderAuthMode.None,
+                ModelIds = ["test-model"]
+            })));
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.Unauthorized)]
+    [InlineData(HttpStatusCode.Forbidden)]
+    public async Task ExplicitCredentialRefusalIsRejectedNotUncertain(HttpStatusCode status)
+    {
+        var result = await CreateProvider(new RecordingHandler(status, "denied")).ExecuteAsync(CreateRequest());
+
+        Assert.Equal(ProviderExecutionOutcome.Rejected, result.Outcome);
+        Assert.Equal(OpenAiCompatibleProvider.ProviderAuthenticationRejectedErrorCode, result.ErrorCode);
+    }
+
+    [Fact]
+    public async Task RefusedConnectionIsRejectedButOtherTransportFailuresRemainUncertain()
+    {
+        var refused = new ThrowingHandler(new HttpRequestException(
+            HttpRequestError.ConnectionError,
+            "refused",
+            new SocketException((int)SocketError.ConnectionRefused)));
+        var result = await CreateProvider(refused).ExecuteAsync(CreateRequest());
+        Assert.Equal(ProviderExecutionOutcome.Rejected, result.Outcome);
+        Assert.Equal(OpenAiCompatibleProvider.ProviderUnreachableErrorCode, result.ErrorCode);
+
+        var reset = new ThrowingHandler(new HttpRequestException(
+            HttpRequestError.ConnectionError,
+            "reset",
+            new SocketException((int)SocketError.ConnectionReset)));
+        await Assert.ThrowsAsync<HttpRequestException>(() => CreateProvider(reset).ExecuteAsync(CreateRequest()).AsTask());
+
+        var ended = new ThrowingHandler(new HttpRequestException(HttpRequestError.ResponseEnded, "ended"));
+        await Assert.ThrowsAsync<HttpRequestException>(() => CreateProvider(ended).ExecuteAsync(CreateRequest()).AsTask());
+
+        var timeout = new ThrowingHandler(new TaskCanceledException("timeout"));
+        await Assert.ThrowsAsync<TaskCanceledException>(() => CreateProvider(timeout).ExecuteAsync(CreateRequest()).AsTask());
+    }
+
     private static OpenAiCompatibleProvider CreateProvider(HttpMessageHandler handler) =>
         new(new HttpClient(handler), Options.Create(new OpenAiCompatibleProviderOptions
         {
@@ -101,6 +183,8 @@ public sealed class OpenAiCompatibleProviderTests
         public string Body { get; private set; } = string.Empty;
         public string? Scheme { get; private set; }
         public string? Credential { get; private set; }
+        public string? ApiKeyHeader { get; private set; }
+        public Uri? RequestUri { get; private set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request, CancellationToken cancellationToken)
@@ -108,9 +192,18 @@ public sealed class OpenAiCompatibleProviderTests
             Body = await request.Content!.ReadAsStringAsync(cancellationToken);
             Scheme = request.Headers.Authorization?.Scheme;
             Credential = request.Headers.Authorization?.Parameter;
+            ApiKeyHeader = request.Headers.TryGetValues("api-key", out var values) ? values.Single() : null;
+            RequestUri = request.RequestUri;
             var response = new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };
             response.Headers.Add("x-request-id", "sensitive-request-id");
             return response;
         }
+    }
+
+    private sealed class ThrowingHandler(Exception exception) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken) =>
+            Task.FromException<HttpResponseMessage>(exception);
     }
 }
