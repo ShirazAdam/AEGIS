@@ -137,7 +137,19 @@ if (builder.Configuration.GetValue<bool>("Aegis:GraphOutbox:Enabled"))
 }
 
 var modelProviderSection = builder.Configuration.GetSection("Aegis:ModelProvider");
-if (modelProviderSection.Exists())
+var modelRosterConfigured = builder.Configuration.GetSection(ModelRoster.ConfigurationSectionPath).Exists();
+if (modelRosterConfigured && modelProviderSection.Exists())
+{
+    throw new InvalidOperationException(
+        "Configure either Aegis:ModelRoster or the legacy Aegis:ModelProvider section, not both. " +
+        "To migrate, move the legacy provider into the roster as a provider entry with a CredentialReference.");
+}
+
+if (modelRosterConfigured)
+{
+    builder.Services.AddAegisModelRoster(builder.Configuration);
+}
+else if (modelProviderSection.Exists())
 {
     builder.Services.Configure<OpenAiCompatibleProviderOptions>(modelProviderSection);
     builder.Services.AddHttpClient<OpenAiCompatibleProvider>()

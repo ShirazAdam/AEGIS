@@ -605,6 +605,196 @@ public sealed record ModelRoutingEvent
                 ("unavailableCriteria", UnavailableCriteria.Length == 0 ? null : UnavailableCriteria)));
 }
 
+/// <summary>
+/// Role-based routing decision. Candidates are recorded in operator priority order as
+/// <c>position:providerId/modelId:outcome</c> entries separated by ';'. No prompts or secrets are recorded.
+/// </summary>
+public sealed record ModelRoleRoutingEvent
+{
+    public Guid SelectionId { get; }
+    public string Role { get; }
+    public string DataClassification { get; }
+    public string? PolicyId { get; }
+    public string Outcome { get; }
+    public string ReasonCode { get; }
+    public int CandidateCount { get; }
+    public int EligibleCandidateCount { get; }
+    public string Candidates { get; }
+    public string? ProviderId { get; }
+    public string? ModelId { get; }
+    public int? PriorityPosition { get; }
+
+    public ModelRoleRoutingEvent(
+        Guid selectionId,
+        string role,
+        string dataClassification,
+        string? policyId,
+        string outcome,
+        string reasonCode,
+        int candidateCount,
+        int eligibleCandidateCount,
+        string candidates,
+        string? providerId = null,
+        string? modelId = null,
+        int? priorityPosition = null)
+    {
+        SelectionId = AuditEventValidation.Required(selectionId, nameof(selectionId));
+        Role = AuditEventValidation.Code(role, nameof(role));
+        DataClassification = AuditEventValidation.Code(dataClassification, nameof(dataClassification));
+        PolicyId = policyId is null ? null : AuditEventValidation.Code(policyId, nameof(policyId));
+        Outcome = AuditEventValidation.Code(outcome, nameof(outcome));
+        if (outcome is not ("Selected" or "NoEligibleRoute"))
+        {
+            throw new ArgumentOutOfRangeException(nameof(outcome));
+        }
+
+        ReasonCode = AuditEventValidation.Code(reasonCode, nameof(reasonCode));
+        if (candidateCount < 0 || eligibleCandidateCount < 0 || eligibleCandidateCount > candidateCount)
+        {
+            throw new ArgumentOutOfRangeException(nameof(candidateCount));
+        }
+
+        CandidateCount = candidateCount;
+        EligibleCandidateCount = eligibleCandidateCount;
+        ArgumentNullException.ThrowIfNull(candidates);
+        Candidates = candidates.Length == 0
+            ? string.Empty
+            : AuditEventValidation.Required(candidates, nameof(candidates), 16_384);
+        ProviderId = providerId is null ? null : AuditEventValidation.Required(providerId, nameof(providerId), 64);
+        ModelId = modelId is null ? null : AuditEventValidation.Required(modelId, nameof(modelId), 191);
+        if (priorityPosition is < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(priorityPosition));
+        }
+
+        PriorityPosition = priorityPosition;
+        var selected = outcome == "Selected";
+        if (selected != (ProviderId is not null && ModelId is not null && PriorityPosition is not null) ||
+            selected != (eligibleCandidateCount > 0))
+        {
+            throw new ArgumentException("Selected outcomes require a route and eligible candidates; no-selection outcomes must omit them.");
+        }
+    }
+
+    public AuditEvent ToAuditEvent(
+        Guid tenantId,
+        Guid executionId,
+        string actorId,
+        DateTimeOffset? occurredAt = null) =>
+        AuditEvent.CreateUnpersisted(
+            Guid.NewGuid(),
+            tenantId,
+            executionId,
+            AuditEventKind.Model,
+            "ModelRoleRoutingSelection",
+            actorId,
+            SelectionId,
+            AuditEventPhase.Observed,
+            occurredAt ?? DateTimeOffset.UtcNow,
+            Optional(
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["selectionId"] = SelectionId.ToString("D"),
+                    ["role"] = Role,
+                    ["dataClassification"] = DataClassification,
+                    ["outcome"] = Outcome,
+                    ["reasonCode"] = ReasonCode,
+                    ["candidateCount"] = CandidateCount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    ["eligibleCandidateCount"] = EligibleCandidateCount.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                },
+                ("policyId", PolicyId),
+                ("candidates", Candidates.Length == 0 ? null : Candidates),
+                ("providerId", ProviderId),
+                ("modelId", ModelId),
+                ("priorityPosition", PriorityPosition?.ToString(System.Globalization.CultureInfo.InvariantCulture))));
+}
+
+/// <summary>
+/// One failed attempt on a role route and the fallback decision taken: <c>FallbackToNextRoute</c> only when the
+/// failure is definitely not delivered, otherwise <c>FallbackRefused</c>; <c>NoFurtherRoute</c> when exhausted.
+/// </summary>
+public sealed record ModelRouteFallbackEvent
+{
+    public Guid SelectionId { get; }
+    public Guid OperationId { get; }
+    public Guid AttemptOperationId { get; }
+    public string Role { get; }
+    public int PriorityPosition { get; }
+    public string ProviderId { get; }
+    public string ModelId { get; }
+    public string FailureClass { get; }
+    public string ErrorCode { get; }
+    public string Decision { get; }
+    public int? NextPriorityPosition { get; }
+
+    public ModelRouteFallbackEvent(
+        Guid selectionId,
+        Guid operationId,
+        Guid attemptOperationId,
+        string role,
+        int priorityPosition,
+        string providerId,
+        string modelId,
+        string failureClass,
+        string errorCode,
+        string decision,
+        int? nextPriorityPosition = null)
+    {
+        SelectionId = AuditEventValidation.Required(selectionId, nameof(selectionId));
+        OperationId = AuditEventValidation.Required(operationId, nameof(operationId));
+        AttemptOperationId = AuditEventValidation.Required(attemptOperationId, nameof(attemptOperationId));
+        Role = AuditEventValidation.Code(role, nameof(role));
+        if (priorityPosition < 1 || nextPriorityPosition <= priorityPosition)
+        {
+            throw new ArgumentOutOfRangeException(nameof(priorityPosition));
+        }
+
+        PriorityPosition = priorityPosition;
+        ProviderId = AuditEventValidation.Required(providerId, nameof(providerId), 64);
+        ModelId = AuditEventValidation.Required(modelId, nameof(modelId), 191);
+        FailureClass = AuditEventValidation.Code(failureClass, nameof(failureClass));
+        ErrorCode = AuditEventValidation.Code(errorCode, nameof(errorCode));
+        Decision = AuditEventValidation.Code(decision, nameof(decision));
+        if (decision is not ("FallbackToNextRoute" or "FallbackRefused" or "NoFurtherRoute") ||
+            (decision == "FallbackToNextRoute") != (nextPriorityPosition is not null))
+        {
+            throw new ArgumentOutOfRangeException(nameof(decision));
+        }
+
+        NextPriorityPosition = nextPriorityPosition;
+    }
+
+    public AuditEvent ToAuditEvent(
+        Guid tenantId,
+        Guid executionId,
+        string actorId,
+        DateTimeOffset? occurredAt = null) =>
+        AuditEvent.CreateUnpersisted(
+            Guid.NewGuid(),
+            tenantId,
+            executionId,
+            AuditEventKind.Model,
+            "ModelRouteFallback",
+            actorId,
+            OperationId,
+            AuditEventPhase.Observed,
+            occurredAt ?? DateTimeOffset.UtcNow,
+            Optional(
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["selectionId"] = SelectionId.ToString("D"),
+                    ["attemptOperationId"] = AttemptOperationId.ToString("D"),
+                    ["role"] = Role,
+                    ["priorityPosition"] = PriorityPosition.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    ["providerId"] = ProviderId,
+                    ["modelId"] = ModelId,
+                    ["failureClass"] = FailureClass,
+                    ["errorCode"] = ErrorCode,
+                    ["decision"] = Decision
+                },
+                ("nextPriorityPosition", NextPriorityPosition?.ToString(System.Globalization.CultureInfo.InvariantCulture))));
+}
+
 public sealed record ProviderExecutionEvent
 {
     public string ProviderId { get; }

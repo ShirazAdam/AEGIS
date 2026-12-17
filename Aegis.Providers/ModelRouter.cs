@@ -158,7 +158,7 @@ public sealed class ModelRouter : IModelRouter
         return result;
     }
 
-    private static bool IsDecisionForRoute(
+    internal static bool IsDecisionForRoute(
         AuthorisationDecision decision,
         ExecutionScope scope,
         string resourceId) =>
@@ -168,7 +168,7 @@ public sealed class ModelRouter : IModelRouter
         StringComparer.Ordinal.Equals(decision.Request.Resource.Id, resourceId) &&
         StringComparer.Ordinal.Equals(decision.Request.Action, GovernanceActions.SelectModel);
 
-    private static bool MeetsPolicy(ModelCapability capability, RoutingPolicy policy)
+    internal static bool MeetsPolicy(ModelCapability capability, RoutingPolicy policy)
     {
         if (policy.MinimumContextWindowTokens is { } minimumContext &&
             (capability.ContextWindowTokens is null || capability.ContextWindowTokens < minimumContext))
@@ -253,7 +253,7 @@ public sealed class ModelRouter : IModelRouter
             ? cost.Amount
             : null;
 
-    private static bool IsComparableCost(ModelCostQuote cost, ModelCostPreference preference) =>
+    internal static bool IsComparableCost(ModelCostQuote cost, ModelCostPreference preference) =>
         StringComparer.Ordinal.Equals(cost.Currency, preference.Currency) &&
         StringComparer.Ordinal.Equals(cost.Unit, preference.Unit);
 
