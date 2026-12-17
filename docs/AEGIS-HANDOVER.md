@@ -25,8 +25,8 @@ The solution targets .NET 11. Project references are checked for cycles in `Aegi
 | Governance and identity | Trusted tenant/subject resolution, scoped grants, constrained agent delegation, static explicit-allow policy with deny precedence, governed executors and mandatory audit are implemented. The API has configurable JWT bearer validation and configuration-based grants; it supplies no grants or identity provider by default. Callers must not use tenant or subject headers as identity. |
 | Audit and replay | SQL and in-memory audit stores, SQL per-execution hash chains, graph policy evidence and replay of recorded events exist. Replay reports integrity and incomplete operations; it does not rerun effects or reconstruct all unrecorded actions. Audit and graph changes are not universally one transaction. |
 | Orleans | Grain foundations cover goals, tasks, conversations, planning, domain/SME metadata, validation, graph, catalogue, policy and audit; SQL storage, clustering and reminders have migrations. Reminders mark tasks ready, not execute models. Grain state is a projection; cross-store operations are not atomic. Agent-session JSON is AES-GCM protected in new and rewritten conversation state; public grain reads remain plaintext-facing and audit hashes remain over plaintext. Existing JSON snapshots are read as legacy plaintext and are encrypted on the next successful conversation-state write. Untouched historical conversations can therefore still contain plaintext until written or explicitly migrated. |
-| Agent Framework and providers | Governed Agent Framework wrappers and a single-turn provider-backed bridge exist. `OpenAiCompatibleProvider` is configurable, requires an explicitly supplied endpoint, model IDs and API key, and has a controlled HTTP test transport. It is not proof of a live provider connection. Model audit records hashes and outcome rather than raw prompts and responses; uncertain outcomes are not automatically retried. |
-| Model routing | Operator-supplied capability profiles, eligibility filtering, model authorisation, deterministic ranking and audited selection/no-selection exist. GPT-5, Claude, Gemini, Llama and Phi are family labels only: there are no built-in prices, quality benchmarks, availability facts or connected vendor adapters. |
+| Agent Framework and providers | Governed Agent Framework wrappers and a single-turn provider-backed bridge exist. `OpenAiCompatibleProvider` is configurable, requires an explicitly supplied endpoint and model IDs, supports `Bearer`, `api-key` header and (loopback only) unauthenticated modes plus an optional `api-version` query, and has a controlled HTTP test transport. It is not proof of a live provider connection. Model audit records hashes and outcome rather than raw prompts and responses; uncertain outcomes are not automatically retried. Refused/unresolvable connections and explicit 401/403 credential refusals are reported as `Rejected` (definitely not executed). |
+| Model routing | Operator-supplied capability profiles, eligibility filtering, model authorisation, deterministic ranking and audited selection/no-selection exist. A declarative model roster adds multiple named providers, role-based priority routing, data classification ceilings and audited safe fallback (see below). GPT-5, Claude, Gemini, Llama and Phi are family labels only: there are no built-in prices, quality benchmarks, availability facts or connected vendor adapters. The goal worker does not use role routing yet. |
 | Data Context | Source, asset, field, classification and lineage contracts; an in-memory catalogue; governed discovery and metadata projection exist. Projection filters by asset/field authorisation and classification, retains provenance and reports omissions. There are no actual source connectors, durable metadata catalogue, source-row retrieval or source credential flows. |
 | MCP | A governed local registry, discovery, server/tool authorisation and audit contracts exist. No remote MCP transport, server authentication, remote discovery or Agent Framework MCP adapter is wired. MCP tool calls are not yet represented as graph tool-invocation provenance. |
 | Observability | Audit instrumentation exposes an activity source and meter. No OpenTelemetry SDK/exporter is configured by the solution. |
@@ -70,11 +70,69 @@ Pushing the Git branch transfers source and migration scripts, **not** databases
 | `Aegis__GraphOutbox__TenantIds__0` | First tenant GUID the outbox worker may poll; further tenant IDs use increasing indexes. Only configured tenants are queried. |
 | `Aegis__GraphOutbox__WorkerId`, `Aegis__GraphOutbox__LeaseSeconds`, `Aegis__GraphOutbox__RetryDelaySeconds`, `Aegis__GraphOutbox__PollIntervalSeconds` | Optional worker identity, bounded SQL lease, retry delay and idle polling interval. The sink must durably deduplicate by `OutboxId`; delivery is at least once. |
 | `Aegis__Internal__ScopeTicketSigningKey` | Base64-encoded shared signing key of at least 256 bits; required when goal routes are enabled and must be shared by participating Orleans silos. |
-| `Aegis__ModelProvider__Endpoint`, `Aegis__ModelProvider__ApiKey`, `Aegis__ModelProvider__ModelIds__0` | OpenAI-compatible endpoint, secret and first advertised model ID; further model IDs use increasing indexes. HTTPS is required except loopback HTTP for development. Optional `Aegis__ModelProvider__ProviderId` and `Aegis__ModelProvider__TimeoutSeconds` configure the adapter. |
+| `Aegis__ModelProvider__Endpoint`, `Aegis__ModelProvider__ApiKey`, `Aegis__ModelProvider__ModelIds__0` | Legacy single OpenAI-compatible endpoint, secret and first advertised model ID; further model IDs use increasing indexes. HTTPS is required except loopback HTTP for development. Optional `Aegis__ModelProvider__ProviderId`, `Aegis__ModelProvider__TimeoutSeconds`, `Aegis__ModelProvider__AuthMode` (`Bearer` default, `ApiKeyHeader`, or loopback-only `None`) and `Aegis__ModelProvider__ApiVersion` configure the adapter. Cannot be combined with `Aegis__ModelRoster`. |
+| `Aegis__ModelRoster__Roles__0__Name`, `Aegis__ModelRoster__Roles__0__Priority__0` | First role name (lowercase identifier) and its highest-priority route `providerId/modelId`; further roles and routes use increasing indexes. |
+| `Aegis__ModelRoster__Providers__0__Id`, `__Kind`, `__Endpoint`, `__AuthMode`, `__CredentialReference`, `__ApiVersion`, `__TimeoutSeconds` | First roster provider. `Kind` is `Local` (loopback only) or `Foundry` (HTTPS only). `AuthMode` is `Bearer`, `ApiKeyHeader` or `None` (not permitted for Foundry). `CredentialReference` names another configuration key holding the secret. |
+| `Aegis__ModelRoster__Providers__0__Models__0__Id`, `__Roles__0`, `__Description`, `__MaximumDataClassification`, `__Cost__Amount`, `__CostCap__Amount` (with `__Currency`, `__Unit`) | First model of that provider, its roles, description, classification ceiling (missing means `Public`) and optional operator-supplied facts: `Family`, `ContextWindowTokens`, `LatencyMilliseconds`, `ReasoningQuality`, `SupportsTools`, `CodeGenerationQuality`, `EvidenceSource`, `EvidenceObservedAt`. |
+| The key named by each `CredentialReference`, for example `Aegis__ModelSecrets__Foundry` | The provider credential. Supply it only through an environment variable or a configured secret store; it must resolve at startup when the provider authenticates. |
 | `Aegis__GoalWorker__Enabled`, `Aegis__GoalWorker__ModelId`, `Aegis__GoalWorker__Instructions` | Worker configuration exists for future use; **do not enable** while the explicit host gate remains. |
 | `Orleans__ClusterId`, `Orleans__ServiceId` | Optional Orleans deployment identifiers. |
 
 The permission examples describe configuration structure, not an instruction to grant broad access. For the worker test's specific grants see `Aegis.IntegrationTests\OrleansRuntimeTests.cs`; response retrieval also needs an explicit `data.access` / `ExecutionEntity` / `goal.response` grant. Configuration-based grants and static policy are a foundation, not a production policy-management system.
+
+## Model roster and role routing
+
+`Aegis:ModelRoster` (`Aegis.Providers\ModelRoster.cs`) declares named providers, their models, operator-defined roles and an explicit priority per role. When it exists, `Program.cs` calls `AddAegisModelRoster`, which validates it, resolves credentials, registers one adapter per provider (named HTTP client `Aegis.ModelRoster.<providerId>`, redirects disabled), the capability catalogue over the roster's operator-supplied facts, `IModelAuthorisation`, `RoleModelRouter` and `RoleRoutedModelExecutor`. With no roster, behaviour is unchanged and the legacy `Aegis:ModelProvider` section still registers a single adapter. Configuring both fails at startup; to migrate, move the legacy provider into the roster as a provider entry with a `CredentialReference` and delete the legacy section. The goal worker still reads `Aegis:GoalWorker:ModelId` and the legacy provider ID; it does not use role routing yet, and its host gate is unchanged.
+
+Example shape (placeholder values only; put secrets in environment variables or a secret store, never in committed files):
+
+```json
+{
+  "Aegis": {
+    "ModelRoster": {
+      "Roles": [
+        { "Name": "planning", "Priority": [ "laptop/<local-model-id>", "foundry/<deployment-or-model-id>" ] },
+        { "Name": "code", "Priority": [ "foundry/<deployment-or-model-id>", "laptop/<local-model-id>" ] }
+      ],
+      "Providers": [
+        {
+          "Id": "laptop", "Kind": "Local", "AuthMode": "None",
+          "Endpoint": "http://127.0.0.1:<port>/v1/chat/completions",
+          "Models": [
+            { "Id": "<local-model-id>", "Roles": [ "planning", "code" ],
+              "Description": "<short description>", "MaximumDataClassification": "Confidential" }
+          ]
+        },
+        {
+          "Id": "foundry", "Kind": "Foundry", "AuthMode": "ApiKeyHeader",
+          "Endpoint": "https://<resource>.openai.azure.com/openai/deployments/<deployment>/chat/completions",
+          "ApiVersion": "<api-version>",
+          "CredentialReference": "Aegis:ModelSecrets:Foundry",
+          "Models": [
+            { "Id": "<deployment-or-model-id>", "Roles": [ "planning", "code" ],
+              "MaximumDataClassification": "Internal",
+              "CostCap": { "Amount": 0, "Currency": "<ISO>", "Unit": "<pricing unit>" } }
+          ]
+        }
+      ]
+    }
+  }
+}
+```
+
+The credential is then supplied as `Aegis__ModelSecrets__Foundry`. For Foundry's OpenAI v1 endpoint (`.../openai/v1/chat/completions`) omit `ApiVersion`; the model ID is sent in the request body.
+
+Validation (startup, fail closed): 1-32 providers with unique IDs; 1-64 roles with unique lowercase names; at most 256 models and 32 routes per role; unique `providerId/modelId`; every model declares at least one known role, every role priority entry names a roster model that declares the role, and every model declaring a role appears in that role's priority list; enum values are names, not numbers; endpoints have no user information, query or fragment; `Local` must be loopback, `Foundry` must be HTTPS and authenticated; authenticated providers require a `CredentialReference` that is a configuration key (and `None` forbids one); the referenced value must resolve; provider entries containing secret-like keys (`ApiKey`, `Key`, `Secret`, `ClientSecret`, `Password`, `Token`, `Credential`, `ConnectionString`) are rejected. A secret placed under the *referenced* key in a committed file cannot be detected: do not do it.
+
+Routing order semantics: candidates are the role's priority list in order. Each is checked, in this order, for data classification, provider registration, model advertisement, cost cap, `RoutingPolicy` hard constraints (minimum context window, maximum latency, tool support, maximum cost; unknown values fail) and Aegis model authorisation of `providerId/modelId`. Eligible routes keep their priority order; the first is selected and the remainder are the only permitted fallbacks. Because priority is a strict total order, the policy's `RankingOrder` is not used for role routes; use `IModelRouter` for criterion ranking. The `ModelRoleRoutingSelection` audit event records the role, effective classification, policy ID, outcome, reason (`Selected`, `NoEligibleRoute` or `UnknownRole`), counts, each candidate as `position:providerId/modelId:outcome` and the selected route and position. It never records prompts, context or credentials; append failure prevents returning a selection.
+
+Classification rule: a route may receive a request only when the request classification is at or below the model's `MaximumDataClassification` (`Public` < `Internal` < `Confidential` < `Restricted`, the existing `Aegis.DataContext.DataClassification`). A model without a configured ceiling is `Public`; `Unknown` is invalid as a ceiling and, as a request classification, is treated as `Restricted`. When the invocation requests projected data context, the executor raises the request classification to at least the execution scope's `MaximumDataClassification`.
+
+Cost cap: an operator ceiling on the model's quoted unit price, not a spend budget. A capped route is eligible only when it also has an operator-supplied `Cost` quote in the same currency and unit at or below the cap.
+
+Fallback semantics (`RoleRoutedModelExecutor`): it moves to the next eligible route only when `ProviderFailureClassifier` classifies the failure as `NotDelivered`: a `Rejected` provider outcome with `ProviderUnreachable` (name resolution failure, or connection refused/host or network unreachable before any request was sent) or `ProviderAuthenticationRejected` (explicit HTTP 401/403; the request reached the endpoint, which was already permitted to receive that classification, but refused it), or an Aegis `AuthorisationDeniedException` before dispatch. Everything else is `Uncertain` and is rethrown without trying another route: timeouts, resets, TLS/proxy errors, truncated responses, 5xx or other non-success statuses, other `Rejected` codes (for example `DuplicateOperation`), audit failures and cancellation. Each failed attempt writes a `ModelRouteFallback` audit event (`FallbackToNextRoute`, `FallbackRefused` or `NoFurtherRoute`) with the logical operation ID, the attempt's operation ID, role, positions, provider/model, failure class and error code. The first attempt uses the caller's operation ID; later attempts use a deterministic derived ID so the process-local duplicate-operation guard still applies. Provider registration is append-only, so routes registered at selection remain registered at execution.
+
+Limits and follow-ups: no live endpoint has been called; Entra ID (managed identity/token) authentication for Foundry is deferred until a credential abstraction (for example `TokenCredential` behind an adapter-level token provider) is added cleanly; per-request spend budgets, health probing and circuit breaking are not implemented; streaming and tool calling remain unsupported. **Next slice: an AWS Bedrock adapter.** Add a `Bedrock` `ModelProviderKind`, its endpoint/region and SigV4 or Bedrock API-key credential-reference validation in `ModelRoster`, a Converse-based `IExecutionProvider` in the `CreateAdapter` switch of `ModelRosterServiceCollectionExtensions`, and an explicit mapping of its pre-send failures to `Rejected` with codes added to `ProviderFailureClassifier.NotDeliveredErrorCodes`.
 
 ## Build, migrations and validation
 
@@ -100,6 +158,8 @@ On 17 December 2026, the full suite ran against three fresh disposable databases
 
 After adding the goal end-to-end suite, `dotnet test Aegis.sln --no-restore -m:1` passed **76 unit, 52 integration and 3 architecture tests** against four fresh disposable databases on the same SQL Server version. This includes all four new end-to-end cases. The same two standalone helpers were skipped.
 
+After adding the model roster and role routing, the same serial command passed **119 unit, 55 integration and 3 architecture tests** against four fresh disposable databases on the same SQL Server version (the same two standalone helpers skipped). The new tests use in-process HTTP handlers only; no live model endpoint or credential was used.
+
 ## Continue in priority order
 
 1. Keep all four SQL integration groups running against isolated disposable SQL Server databases as changes land. Leave the production worker gate in place; passing controlled end-to-end tests does not establish production readiness.
@@ -107,3 +167,4 @@ After adding the goal end-to-end suite, `dotnet test Aegis.sln --no-restore -m:1
 3. Delegated Data Context authorisation uses explicitly narrowed scopes and has local coverage for field exclusion, provenance, cross-tenant/subject denial and audit failure. The goal worker does not request context; keep broader ambient/root-scope authorisation prohibited.
 4. Validate configured OIDC against an appropriate issuer and the OpenAI-compatible adapter against an authorised live endpoint only when credentials and permissions are available. Confirm logging/redaction and adverse outcomes without committing secrets or inventing model capability facts.
 5. Address production gaps incrementally: durable provider idempotency/unknown-outcome reconciliation, response-key retirement/lifecycle automation and historical conversation-state migration, a configured and verified graph outbox sink/worker and retention, operational monitoring/restore, durable Data Context catalogue/connectors, and governed MCP transport and graph provenance. Preserve abstraction boundaries and add focused tests as each feature is actually implemented.
+6. Model providers: add the AWS Bedrock adapter as the next slice (see the roster section), then Entra ID authentication for Foundry, then wire role routing into the goal worker only once its gate is lifted.
