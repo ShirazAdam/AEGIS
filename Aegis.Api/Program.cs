@@ -114,7 +114,6 @@ if (!string.IsNullOrWhiteSpace(connectionString))
 {
     builder.Services.AddSingleton<IGoalWorkStore>(_ => new SqlServerGoalWorkStore(connectionString));
     builder.Services.AddSingleton<IGraphOutboxStore>(_ => new SqlServerGraphOutboxStore(connectionString));
-    builder.Services.AddTransient<GraphOutboxPublisher>();
     builder.Services.AddSingleton<GoalSubmissionService>();
     builder.Services.AddSingleton<GoalResponseService>();
 }
@@ -133,6 +132,7 @@ if (builder.Configuration.GetValue<bool>("Aegis:GraphOutbox:Enabled"))
             "Register an IGraphOutboxSink implementation before enabling graph outbox delivery.");
     }
 
+    builder.Services.AddTransient<GraphOutboxPublisher>();
     builder.Services.AddHostedService<GraphOutboxBackgroundService>();
 }
 
