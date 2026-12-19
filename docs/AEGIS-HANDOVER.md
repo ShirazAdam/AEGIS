@@ -26,7 +26,7 @@ The solution targets .NET 11. Project references are checked for cycles in `Aegi
 | Audit and replay | SQL and in-memory audit stores, SQL per-execution hash chains, graph policy evidence and replay of recorded events exist. Replay reports integrity and incomplete operations; it does not rerun effects or reconstruct all unrecorded actions. Audit and graph changes are not universally one transaction. |
 | Orleans | Grain foundations cover goals, tasks, conversations, planning, domain/SME metadata, validation, graph, catalogue, policy and audit; SQL storage, clustering and reminders have migrations. Reminders mark tasks ready, not execute models. Grain state is a projection; cross-store operations are not atomic. Agent-session JSON is AES-GCM protected in new and rewritten conversation state; public grain reads remain plaintext-facing and audit hashes remain over plaintext. Existing JSON snapshots are read as legacy plaintext and are encrypted on the next successful conversation-state write. Untouched historical conversations can therefore still contain plaintext until written or explicitly migrated. |
 | Agent Framework and providers | Governed Agent Framework wrappers and a single-turn provider-backed bridge exist. `OpenAiCompatibleProvider` is configurable, requires an explicitly supplied endpoint and model IDs, supports `Bearer`, `api-key` header and (loopback only) unauthenticated modes plus an optional `api-version` query, and has a controlled HTTP test transport. It is not proof of a live provider connection. Model audit records hashes and outcome rather than raw prompts and responses; uncertain outcomes are not automatically retried. Refused/unresolvable connections and explicit 401/403 credential refusals are reported as `Rejected` (definitely not executed). |
-| Model routing | Operator-supplied capability profiles, eligibility filtering, model authorisation, deterministic ranking and audited selection/no-selection exist. The roster supports local OpenAI-compatible servers, Microsoft Foundry and AWS Bedrock Converse with role-based priorities, classification ceilings and audited safe fallback. Family labels do not imply prices, benchmarks or live availability. The goal worker does not use role routing yet. |
+| Model routing | Operator-supplied capability profiles, eligibility filtering, model authorisation, deterministic ranking and audited selection/no-selection exist. The roster supports local OpenAI-compatible servers, Microsoft Foundry and AWS Bedrock Converse with role-based priorities, classification ceilings and audited safe fallback. Role-routed executions can share an encrypted, provider-neutral conversation history across all three, classified at its most sensitive turn (see [Shared conversation history](#shared-conversation-history)). Family labels do not imply prices, benchmarks or live availability. The goal worker does not use role routing yet. |
 | Data Context | Source, asset, field, classification and lineage contracts; an in-memory catalogue; governed discovery and metadata projection exist. Projection filters by asset/field authorisation and classification, retains provenance and reports omissions. There are no actual source connectors, durable metadata catalogue, source-row retrieval or source credential flows. |
 | MCP | A governed local registry, discovery, server/tool authorisation and audit contracts exist. No remote MCP transport, server authentication, remote discovery or Agent Framework MCP adapter is wired. MCP tool calls are not yet represented as graph tool-invocation provenance. |
 | Observability | Audit instrumentation exposes an activity source and meter. No OpenTelemetry SDK/exporter is configured by the solution. |
@@ -66,6 +66,8 @@ Pushing the Git branch transfers source and migration scripts, **not** databases
 | `Aegis__GoalResponses__PreviousKeys__0__KeyId`, `Aegis__GoalResponses__PreviousKeys__0__Key` | Optional indexed previous key identifier and base64-encoded 256-bit AES key, used only to decrypt existing responses. Add further retained keys at indexes `1`, `2`, and so on. Key IDs must be unique across active and previous keys. |
 | `Aegis__AgentSessions__KeyId`, `Aegis__AgentSessions__Key` | Active agent-session key identifier and base64-encoded 256-bit AES key. Required by the Orleans conversation grain whenever it reads or writes agent-session state. |
 | `Aegis__AgentSessions__PreviousKeys__0__KeyId`, `Aegis__AgentSessions__PreviousKeys__0__Key` | Optional indexed retained agent-session key, used only to decrypt existing envelopes after rotation. Key IDs must be unique across active and previous keys. Retain old keys while any stored snapshots use them. |
+| `Aegis__ConversationHistory__KeyId`, `Aegis__ConversationHistory__Key` | Active shared conversation-history key identifier and base64-encoded 256-bit AES key. Configuring this section together with `ConnectionStrings__ExecutionGraph` enables provider-neutral history for role-routed executions; a present section with a missing or invalid key fails at startup. Use a key separate from the agent-session and response keys. |
+| `Aegis__ConversationHistory__PreviousKeys__0__KeyId`, `Aegis__ConversationHistory__PreviousKeys__0__Key` | Optional indexed retained conversation-history key, used only to decrypt existing turns after rotation. Retain it while any retained turn uses it. |
 | `Aegis__GraphOutbox__Enabled` | Opt-in polling worker. Requires a registered `IGraphOutboxSink`, SQL connection, and explicit tenant IDs. Disabled by default. |
 | `Aegis__GraphOutbox__TenantIds__0` | First tenant GUID the outbox worker may poll; further tenant IDs use increasing indexes. Only configured tenants are queried. |
 | `Aegis__GraphOutbox__WorkerId`, `Aegis__GraphOutbox__LeaseSeconds`, `Aegis__GraphOutbox__RetryDelaySeconds`, `Aegis__GraphOutbox__PollIntervalSeconds` | Optional worker identity, bounded SQL lease, retry delay and idle polling interval. The sink must durably deduplicate by `OutboxId`; delivery is at least once. |
@@ -73,7 +75,7 @@ Pushing the Git branch transfers source and migration scripts, **not** databases
 | `Aegis__ModelProvider__Endpoint`, `Aegis__ModelProvider__ApiKey`, `Aegis__ModelProvider__ModelIds__0` | Legacy single OpenAI-compatible endpoint, secret and first advertised model ID; further model IDs use increasing indexes. HTTPS is required except loopback HTTP for development. Optional `Aegis__ModelProvider__ProviderId`, `Aegis__ModelProvider__TimeoutSeconds`, `Aegis__ModelProvider__AuthMode` (`Bearer` default, `ApiKeyHeader`, or loopback-only `None`) and `Aegis__ModelProvider__ApiVersion` configure the adapter. Cannot be combined with `Aegis__ModelRoster`. |
 | `Aegis__ModelRoster__Roles__0__Name`, `Aegis__ModelRoster__Roles__0__Priority__0` | First role name (lowercase identifier) and its highest-priority route `providerId/modelId`; further roles and routes use increasing indexes. |
 | `Aegis__ModelRoster__Providers__0__Id`, `__Kind`, `__Endpoint`, `__AuthMode`, `__CredentialReference`, `__ApiVersion`, `__TimeoutSeconds` | First roster provider. `Kind` is `Local` (loopback only) or `Foundry` (HTTPS only). `AuthMode` is `Bearer`, `ApiKeyHeader` or `None` (not permitted for Foundry). `CredentialReference` names another configuration key holding the secret. |
-| `Aegis__ModelRoster__Providers__0__Models__0__Id`, `__Roles__0`, `__Description`, `__MaximumDataClassification`, `__Cost__Amount`, `__CostCap__Amount` (with `__Currency`, `__Unit`) | First model of that provider, its roles, description, classification ceiling (missing means `Public`) and optional operator-supplied facts: `Family`, `ContextWindowTokens`, `LatencyMilliseconds`, `ReasoningQuality`, `SupportsTools`, `CodeGenerationQuality`, `EvidenceSource`, `EvidenceObservedAt`. |
+| `Aegis__ModelRoster__Providers__0__Models__0__Id`, `__Roles__0`, `__Description`, `__MaximumDataClassification`, `__HistoryBudgetCharacters`, `__Cost__Amount`, `__CostCap__Amount` (with `__Currency`, `__Unit`) | First model of that provider, its roles, description, classification ceiling (missing means `Public`), shared-history allowance in characters (default 16,384; `0` sends no prior turns) and optional operator-supplied facts: `Family`, `ContextWindowTokens`, `LatencyMilliseconds`, `ReasoningQuality`, `SupportsTools`, `CodeGenerationQuality`, `EvidenceSource`, `EvidenceObservedAt`. |
 | The key named by each `CredentialReference`, for example `Aegis__ModelSecrets__Foundry` | The provider credential. Supply it only through an environment variable or a configured secret store; it must resolve at startup when the provider authenticates. |
 | `Aegis__GoalWorker__Enabled`, `Aegis__GoalWorker__ModelId`, `Aegis__GoalWorker__Instructions` | Worker configuration exists for future use; **do not enable** while the explicit host gate remains. |
 | `Orleans__ClusterId`, `Orleans__ServiceId` | Optional Orleans deployment identifiers. |
@@ -100,7 +102,8 @@ Example shape (placeholder values only; put secrets in environment variables or 
           "Endpoint": "http://127.0.0.1:<port>/v1/chat/completions",
           "Models": [
             { "Id": "<local-model-id>", "Roles": [ "planning", "code" ],
-              "Description": "<short description>", "MaximumDataClassification": "Confidential" }
+              "Description": "<short description>", "MaximumDataClassification": "Confidential",
+              "HistoryBudgetCharacters": 32768 }
           ]
         },
         {
@@ -148,6 +151,68 @@ Bedrock SDK failures do not extend the fallback allow-list: network faults, time
 
 Limits and follow-ups: no live endpoint has been called; Entra ID (managed identity/token) authentication for Foundry, per-request spend budgets, health probing and circuit breaking remain unimplemented.
 
+### Shared conversation history
+
+Enablement: when both `ConnectionStrings:ExecutionGraph` (Orleans) and the `Aegis:ConversationHistory` key section are configured, `Program.cs` validates the keys at startup and registers `GrainConversationHistoryStore`. `RoleRoutedModelExecutor` then shares one provider-neutral history per tenant and conversation across every roster route: local OpenAI-compatible, Foundry and Bedrock. Prior turns may come from any provider or model. Without either setting, role-routed executions remain single-turn exactly as before.
+
+Storage: `ConversationHistoryGrain` (`Aegis.Orleans\ConversationHistoryGrain.cs`) is keyed by tenant and conversation through `RuntimeGrainKey`. It persists as the `conversationHistory` state in the existing `AegisRuntime` Orleans grain storage, so no SQL migration is needed. The first recorded exchange binds the conversation to its execution; another execution or tenant is rejected. Each turn records role, text, classification, provider and model, the logical and successful-attempt operation IDs, its sequence and a UTC timestamp.
+
+Every read and write goes through `IRuntimeOperationAuthorizer` for the `Conversation` entity. Tenant and execution are taken from the trusted execution scope, never from headers. A host that uses `GovernedRuntimeOperationAuthorizer` must put the current execution scope ticket in the Orleans `RequestContext` before calling the executor, as `GoalWorkDispatcher` does for its grains.
+
+Encryption:
+- Each turn's text is encrypted separately with the shared AES-GCM key ring in an `AEGIS-CONVERSATION-HISTORY-V1:` envelope.
+- Metadata is stored in clear but authenticated as associated data. This binds tenant, conversation, execution, turn ID, sequence, role, classification, provider, model, operation IDs and timestamp.
+- Moving a turn to another conversation or execution, reordering it, changing its role or lowering its classification makes the whole load fail closed. No partial history is sent.
+- Rotation works as for agent sessions. Configure a new active key and move the old one to `PreviousKeys`, which only decrypt. Existing turns are not re-encrypted, so retain each previous key until every turn written with it has been evicted.
+- Audit and logs carry only hashes, counts, versions, classifications and identifiers, never turn text.
+
+Classification (fail closed):
+- The executor loads history once, before route selection. It raises the routing classification to the highest of:
+  - the request classification;
+  - the scope ceiling, when context is requested;
+  - the conversation's stored high-water mark;
+  - every retained turn.
+- An unknown or missing history classification is `Restricted`.
+- The high-water mark never decreases and covers turns that were evicted or would be trimmed. Once a conversation has held `Confidential` content, routes below `Confidential` are skipped for the rest of that conversation, even if their allowance would send none of it.
+- History is never filtered or redacted per model.
+- The user turn is recorded at the request classification. The assistant turn is recorded at the effective routing classification, because the answer may draw on history and projected context.
+
+Allowance: `HistoryBudgetCharacters`, set per roster model, is the maximum number of UTF-16 characters of prior turn text sent to that model.
+- The unit is characters, not tokens, because Aegis has no tokeniser for every provider. Choose a value that leaves room within the model's context window.
+- The default is 16,384, the permitted range is 0-1,048,576, and `0` sends no prior turns.
+- The allowance excludes instructions, the current input, Data Context and the notice.
+- After route selection, each attempted route receives the most recent whole exchanges (a user turn and its answer) that fit. The oldest are dropped first and a turn is never split. Selection stops at the first exchange that does not fit, so older exchanges are never skipped into the gap.
+- Whenever earlier turns are left out, by the allowance or by retention, the adapter adds a fixed omission notice to the system instructions.
+
+Native mapping:
+- **OpenAI-compatible (local and Foundry):** a system message, then alternating `user`/`assistant` messages. Consecutive same-role turns are joined with a blank line, and a trailing user turn is merged into the current user message.
+- **Bedrock Converse:** system blocks (the instructions, then any notice), then messages that strictly alternate and begin with `user`. Consecutive same-role turns become separate text blocks of one message, and trailing user history becomes the first blocks of the current user message.
+- Data Context metadata is attached only to the current user message, marked untrusted as before, and is never stored in history.
+
+Recording:
+- The user (input) and assistant (output) turns are appended once, only after the final route returns `Completed`, with the selected provider/model and the successful attempt's operation ID.
+- Fallback attempts reuse the one loaded history and record nothing.
+- After an uncertain, failed or cancelled outcome, or when no route is eligible, **neither** turn is recorded. A retry is therefore a clean replay, and history never holds a question without its answer.
+- The append is idempotent on the logical operation ID: identical content returns `AlreadyRecorded` and different content returns `OperationConflict`.
+- The append is also guarded by the loaded version: a concurrent append returns `VersionConflict`.
+- A conflict or store failure does not discard the completed response. It is returned in `RoleRoutedExecutionResult.History.AppendOutcome` and audited, and that exchange is simply absent from history. The executor does not retry the append.
+
+Retention: the grain keeps at most 1,000 turns and 8,388,608 characters per conversation and evicts the oldest whole exchanges; the newest is always kept. Evicted turns are reported and count as omitted. The operation ledger keeps the last 4,096 operation IDs; older retries are still stopped by the version guard.
+
+Audit events:
+- `ConversationHistoryLoaded` records the version, retained and evicted counts, and the history, request and effective classifications.
+- `ProviderExecution` gains `historyTurnCount`, `historyOmittedTurnCount` and `historySha256`; included history also contributes to its input hash, which is unchanged when no history is sent.
+- `ConversationHistoryAppendOutcome` records the executor's result, with the exchange SHA-256 when known.
+- The grain's own `ConversationHistoryAppend` records `Started`, `Completed` and `Failed`.
+
+Limits:
+- Agent Framework session state (`ConversationGrain`, `Aegis:AgentSessions`) remains separate compatibility storage. It is not imported into, migrated to or derived from the neutral history.
+- There is no summarisation.
+- The goal worker is not wired to role routing or history, and its host gate is unchanged.
+- A conversation is bound to one execution.
+- There is no age-based retention or erasure tooling.
+- Character allowances only approximate token limits.
+
 ## Build, migrations and validation
 
 Install a compatible .NET 11 SDK and access the repository on the new computer. From the repository root:
@@ -173,6 +238,8 @@ On 17 December 2026, the full suite ran against three fresh disposable databases
 After adding the goal end-to-end suite, `dotnet test Aegis.sln --no-restore -m:1` passed **76 unit, 52 integration and 3 architecture tests** against four fresh disposable databases on the same SQL Server version. This includes all four new end-to-end cases. The same two standalone helpers were skipped.
 
 After adding the model roster and role routing, the same serial command passed **119 unit, 55 integration and 3 architecture tests** against four fresh disposable databases on the same SQL Server version (the same two standalone helpers skipped). The new tests use in-process HTTP handlers only; no live model endpoint or credential was used.
+
+After adding shared conversation history (API 1.0.5), the same serial command passed **161 unit, 65 integration and 3 architecture tests** against four fresh disposable databases on SQL Server 2025 Developer Edition (17.0.1165.4), with the same two standalone helpers skipped. The history tests use fake stores, in-process HTTP and Bedrock SDK handlers and an in-process Orleans test cluster only; no live model, AWS or Azure endpoint was called.
 
 ## Continue in priority order
 

@@ -51,7 +51,37 @@ public sealed class BedrockProvider : IExecutionProvider
             throw new ArgumentException("The request does not match this provider's configured identity and models.", nameof(request));
         }
 
-        var content = new List<ContentBlock> { new() { Text = request.Input } };
+        var system = new List<SystemContentBlock> { new() { Text = request.Instructions } };
+        if (request.History.HasOmissions)
+        {
+            system.Add(new SystemContentBlock { Text = ProviderConversationHistory.OmissionNotice });
+        }
+
+        // Converse requires strictly alternating roles beginning with a user message: consecutive same-role turns
+        // become separate text blocks of one message, and a trailing user turn joins the current user message.
+        var messages = new List<Message>();
+        var content = new List<ContentBlock>();
+        var history = request.History.ToMessages();
+        for (var index = 0; index < history.Count; index++)
+        {
+            var historyMessage = history[index];
+            var parts = historyMessage.Parts.Select(part => new ContentBlock { Text = part }).ToList();
+            if (index == history.Count - 1 && historyMessage.Role == ProviderConversationRole.User)
+            {
+                content = parts;
+                break;
+            }
+
+            messages.Add(new Message
+            {
+                Role = historyMessage.Role == ProviderConversationRole.User
+                    ? ConversationRole.User
+                    : ConversationRole.Assistant,
+                Content = parts
+            });
+        }
+
+        content.Add(new ContentBlock { Text = request.Input });
         if (request.Context is not null)
         {
             content.Add(new ContentBlock
@@ -60,11 +90,12 @@ public sealed class BedrockProvider : IExecutionProvider
             });
         }
 
+        messages.Add(new Message { Role = ConversationRole.User, Content = content });
         var converse = new ConverseRequest
         {
             ModelId = request.ModelId,
-            System = [new SystemContentBlock { Text = request.Instructions }],
-            Messages = [new Message { Role = ConversationRole.User, Content = content }],
+            System = system,
+            Messages = messages,
             InferenceConfig = new InferenceConfiguration { MaxTokens = _maxOutputTokens }
         };
 

@@ -64,6 +64,7 @@ public sealed class ModelRosterModelOptions
     public ModelRosterCostOptions? CostCap { get; set; }
     public string? EvidenceSource { get; set; }
     public DateTimeOffset? EvidenceObservedAt { get; set; }
+    public int? HistoryBudgetCharacters { get; set; }
 }
 
 public sealed class ModelRosterCostOptions
@@ -92,7 +93,8 @@ public sealed record ModelRosterModel(
     string? Description,
     DataClassification MaximumDataClassification,
     ModelCapability Capability,
-    ModelCostQuote? CostCap)
+    ModelCostQuote? CostCap,
+    int HistoryBudgetCharacters = ModelRoster.DefaultHistoryBudgetCharacters)
 {
     public string RouteId => $"{ProviderId}/{ModelId}";
 }
@@ -112,6 +114,14 @@ public sealed class ModelRoster
     public const int MaximumModels = 256;
     public const int MaximumRoles = 64;
     public const int MaximumRoutesPerRole = 32;
+
+    /// <summary>
+    /// Conservative conversation history allowance, in characters (UTF-16 code units) of prior turn text, for a model
+    /// that does not configure <c>HistoryBudgetCharacters</c>. Token counts are not available before dispatch.
+    /// </summary>
+    public const int DefaultHistoryBudgetCharacters = 16_384;
+
+    public const int MaximumHistoryBudgetCharacters = Aegis.Agents.ProviderConversationHistory.MaximumCharacters;
 
     private static readonly string[] InlineSecretKeys =
         ["ApiKey", "Key", "Secret", "ClientSecret", "Password", "Token", "Credential", "ConnectionString",
@@ -136,6 +146,14 @@ public sealed class ModelRoster
     public IReadOnlyCollection<ModelRosterRole> Roles => _roles.Values.ToArray();
 
     public bool TryGetRole(string role, out ModelRosterRole? value) => _roles.TryGetValue(role, out value);
+
+    public bool TryGetModel(string providerId, string modelId, out ModelRosterModel? value)
+    {
+        value = Models.FirstOrDefault(model =>
+            StringComparer.Ordinal.Equals(model.ProviderId, providerId) &&
+            StringComparer.Ordinal.Equals(model.ModelId, modelId));
+        return value is not null;
+    }
 
     /// <summary>
     /// Binds and validates <c>Aegis:ModelRoster</c>. Inline secret-like keys under a provider are rejected;
@@ -425,6 +443,12 @@ public sealed class ModelRoster
             throw Invalid($"Model '{routeId}' MaximumDataClassification cannot be Unknown.");
         }
 
+        var historyBudget = model.HistoryBudgetCharacters ?? DefaultHistoryBudgetCharacters;
+        if (historyBudget is < 0 or > MaximumHistoryBudgetCharacters)
+        {
+            throw Invalid($"Model '{routeId}' HistoryBudgetCharacters must be between 0 and {MaximumHistoryBudgetCharacters}.");
+        }
+
         var family = model.Family is null
             ? ModelFamily.Other
             : ParseEnum<ModelFamily>(model.Family, $"model '{routeId}' Family");
@@ -460,7 +484,8 @@ public sealed class ModelRoster
             model.Description,
             classification,
             capability,
-            costCap);
+            costCap,
+            historyBudget);
     }
 
     private static ModelCostQuote? Cost(ModelRosterCostOptions? cost, string routeId, string name)

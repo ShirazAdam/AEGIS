@@ -177,6 +177,28 @@ public sealed class ProviderExecutionService
         _scopeManager = delegation?.ScopeManager;
     }
 
+    public ValueTask<ProviderExecutionResponse> ExecuteAsync(
+        string providerId,
+        string modelId,
+        string agentId,
+        AegisAgentRole agentRole,
+        string instructions,
+        AgentInvocationRequest invocation,
+        CancellationToken cancellationToken = default) =>
+        ExecuteAsync(
+            providerId,
+            modelId,
+            agentId,
+            agentRole,
+            instructions,
+            invocation,
+            ProviderConversationHistory.Empty,
+            cancellationToken);
+
+    /// <summary>
+    /// Executes one provider request with prior conversation turns already selected for this route. The history is
+    /// covered by the audited input hash, and its turn count and content hash (never its content) are audited.
+    /// </summary>
     public async ValueTask<ProviderExecutionResponse> ExecuteAsync(
         string providerId,
         string modelId,
@@ -184,9 +206,11 @@ public sealed class ProviderExecutionService
         AegisAgentRole agentRole,
         string instructions,
         AgentInvocationRequest invocation,
+        ProviderConversationHistory history,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(invocation);
+        ArgumentNullException.ThrowIfNull(history);
         cancellationToken.ThrowIfCancellationRequested();
         var scope = await _scopeAccessor.GetCurrentScopeAsync(cancellationToken);
         if (scope is null ||
@@ -251,7 +275,8 @@ public sealed class ProviderExecutionService
                         agentRole,
                         instructions,
                         invocation.Input,
-                        context);
+                        context,
+                        history);
                     var inputHash = HashInput(providerRequest);
                     var key = new ProviderOperationKey(scope.TenantId, scope.ExecutionId, invocation.OperationId);
 
@@ -586,21 +611,43 @@ public sealed class ProviderExecutionService
             outputTokens,
             cost.Knowledge.ToString(),
             cost.Amount,
-            cost.Currency)
+            cost.Currency,
+            request.History.IsEmpty ? null : request.History.Turns.Count,
+            request.History.IsEmpty ? null : request.History.OmittedTurnCount,
+            request.History.IsEmpty ? null : HashHistory(request.History))
             .ToAuditEvent(scope.TenantId, scope.ExecutionId, scope.ActorId);
         await _auditEventStore.AppendAsync(auditEvent, cancellationToken);
     }
 
     private static string HashInput(ProviderExecutionRequest request)
     {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(new
-        {
-            request.Input,
-            request.Instructions,
-            request.Context
-        });
+        // Requests without history keep their established input hash.
+        var bytes = request.History.IsEmpty
+            ? JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                request.Input,
+                request.Instructions,
+                request.Context
+            })
+            : JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                request.Input,
+                request.Instructions,
+                request.Context,
+                History = HistoryPayload(request.History)
+            });
         return Convert.ToHexString(SHA256.HashData(bytes));
     }
+
+    private static string HashHistory(ProviderConversationHistory history) =>
+        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(HistoryPayload(history))));
+
+    private static object HistoryPayload(ProviderConversationHistory history) =>
+        new
+        {
+            Turns = history.Turns.Select(turn => new { Role = turn.Role.ToString(), turn.Text }).ToArray(),
+            history.OmittedTurnCount
+        };
 
     private static string Hash(string value) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value)));

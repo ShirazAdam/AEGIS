@@ -182,6 +182,18 @@ if (goalSubmissionEnabled)
 
 if (!string.IsNullOrWhiteSpace(connectionString))
 {
+    // Provider-neutral conversation history is enabled only with Orleans storage and its own encryption key.
+    var conversationHistoryEnabled = builder.Configuration
+        .GetSection(ConversationHistoryProtector.ConfigurationSectionPath)
+        .Exists();
+    if (conversationHistoryEnabled)
+    {
+        // Validate keys at startup rather than on first use.
+        var conversationHistoryProtector = new ConversationHistoryProtector(builder.Configuration);
+        builder.Services.AddSingleton<IConversationHistoryProtector>(conversationHistoryProtector);
+        builder.Services.AddSingleton<IConversationHistoryStore, GrainConversationHistoryStore>();
+    }
+
     builder.Host.UseOrleans(siloBuilder =>
     {
         siloBuilder.ConfigureServices(services =>

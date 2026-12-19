@@ -139,6 +139,126 @@ public sealed record ProviderCapabilities
         };
 }
 
+public enum ProviderConversationRole
+{
+    User,
+    Assistant
+}
+
+/// <summary>One prior turn of a provider-neutral conversation, sent to a model as native chat history.</summary>
+public sealed record ProviderConversationTurn
+{
+    public const int MaximumTextLength = 4_194_304;
+
+    public ProviderConversationRole Role { get; }
+    public string Text { get; }
+
+    public ProviderConversationTurn(ProviderConversationRole role, string text)
+    {
+        if (!Enum.IsDefined(role))
+        {
+            throw new ArgumentOutOfRangeException(nameof(role));
+        }
+
+        if (string.IsNullOrWhiteSpace(text) || text.Length > MaximumTextLength)
+        {
+            throw new ArgumentException(
+                $"Conversation turn text must contain between 1 and {MaximumTextLength} characters.", nameof(text));
+        }
+
+        Role = role;
+        Text = text;
+    }
+}
+
+/// <summary>A native provider message: one or more consecutive turns of the same role, in order.</summary>
+public sealed record ProviderConversationMessage(ProviderConversationRole Role, IReadOnlyList<string> Parts);
+
+/// <summary>
+/// Prior conversation turns selected for one provider request. History is never filtered or redacted per model:
+/// the caller selects the most recent whole turns that fit the route's allowance, and
+/// <see cref="OmittedTurnCount"/> records how many earlier turns were left out. Data Context metadata is never part of
+/// history; it belongs to the current turn only.
+/// </summary>
+public sealed record ProviderConversationHistory
+{
+    /// <summary>The maximum total characters (UTF-16 code units) of history text in one request.</summary>
+    public const int MaximumCharacters = 1_048_576;
+
+    /// <summary>Separator used when consecutive same-role turns are combined into one text message.</summary>
+    public const string PartSeparator = "\n\n";
+
+    /// <summary>Fixed notice that adapters add to the system instructions whenever earlier turns were omitted.</summary>
+    public const string OmissionNotice =
+        "Aegis notice: earlier turns of this conversation have been omitted from this request to fit the selected " +
+        "model's conversation history allowance. Do not assume the omitted turns contained nothing relevant.";
+
+    public static ProviderConversationHistory Empty { get; } = new([], 0);
+
+    public IReadOnlyList<ProviderConversationTurn> Turns { get; }
+    public int OmittedTurnCount { get; }
+    public int Characters { get; }
+    public bool HasOmissions => OmittedTurnCount > 0;
+    public bool IsEmpty => Turns.Count == 0 && OmittedTurnCount == 0;
+
+    public ProviderConversationHistory(IEnumerable<ProviderConversationTurn> turns, int omittedTurnCount = 0)
+    {
+        ArgumentNullException.ThrowIfNull(turns);
+        ArgumentOutOfRangeException.ThrowIfNegative(omittedTurnCount);
+        var materialised = turns.ToArray();
+        long characters = 0;
+        foreach (var turn in materialised)
+        {
+            ArgumentNullException.ThrowIfNull(turn, nameof(turns));
+            characters += turn.Text.Length;
+        }
+
+        if (characters > MaximumCharacters)
+        {
+            throw new ArgumentException(
+                $"Conversation history must not exceed {MaximumCharacters} characters.", nameof(turns));
+        }
+
+        if (materialised.Length > 0 && materialised[0].Role != ProviderConversationRole.User)
+        {
+            throw new ArgumentException("Conversation history must begin with a user turn.", nameof(turns));
+        }
+
+        Turns = Array.AsReadOnly(materialised);
+        OmittedTurnCount = omittedTurnCount;
+        Characters = (int)characters;
+    }
+
+    /// <summary>
+    /// Groups consecutive turns of the same role into one message, preserving order, so every provider receives a
+    /// strictly alternating sequence that begins with a user message.
+    /// </summary>
+    public IReadOnlyList<ProviderConversationMessage> ToMessages()
+    {
+        var messages = new List<ProviderConversationMessage>();
+        var parts = new List<string>();
+        ProviderConversationRole? role = null;
+        foreach (var turn in Turns)
+        {
+            if (role is { } current && current != turn.Role)
+            {
+                messages.Add(new ProviderConversationMessage(current, parts.ToArray()));
+                parts.Clear();
+            }
+
+            role = turn.Role;
+            parts.Add(turn.Text);
+        }
+
+        if (role is { } last)
+        {
+            messages.Add(new ProviderConversationMessage(last, parts.ToArray()));
+        }
+
+        return messages.AsReadOnly();
+    }
+}
+
 public sealed record ProviderExecutionRequest
 {
     public Guid TenantId { get; }
@@ -151,6 +271,7 @@ public sealed record ProviderExecutionRequest
     public string Instructions { get; }
     public string Input { get; }
     public DataContextDocument? Context { get; }
+    public ProviderConversationHistory History { get; }
 
     public ProviderExecutionRequest(
         Guid tenantId,
@@ -162,7 +283,8 @@ public sealed record ProviderExecutionRequest
         AegisAgentRole agentRole,
         string instructions,
         string input,
-        DataContextDocument? context = null)
+        DataContextDocument? context = null,
+        ProviderConversationHistory? history = null)
     {
         if (tenantId == Guid.Empty || executionId == Guid.Empty || operationId == Guid.Empty)
         {
@@ -203,6 +325,7 @@ public sealed record ProviderExecutionRequest
         Instructions = instructions;
         Input = input;
         Context = context;
+        History = history ?? ProviderConversationHistory.Empty;
     }
 }
 

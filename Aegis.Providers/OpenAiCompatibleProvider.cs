@@ -121,6 +121,32 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
                            JsonSerializer.Serialize(request.Context);
         }
 
+        var systemContent = request.History.HasOmissions
+            ? request.Instructions + ProviderConversationHistory.PartSeparator + ProviderConversationHistory.OmissionNotice
+            : request.Instructions;
+        var messages = new[] { new { role = "system", content = systemContent } }.ToList();
+        var history = request.History.ToMessages();
+        var currentParts = new List<string>();
+        for (var index = 0; index < history.Count; index++)
+        {
+            var historyMessage = history[index];
+            if (index == history.Count - 1 && historyMessage.Role == ProviderConversationRole.User)
+            {
+                // Keep strict alternation: a trailing user turn is combined with the current user message.
+                currentParts.AddRange(historyMessage.Parts);
+                break;
+            }
+
+            messages.Add(new
+            {
+                role = historyMessage.Role == ProviderConversationRole.User ? "user" : "assistant",
+                content = string.Join(ProviderConversationHistory.PartSeparator, historyMessage.Parts)
+            });
+        }
+
+        currentParts.Add(userContent);
+        messages.Add(new { role = "user", content = string.Join(ProviderConversationHistory.PartSeparator, currentParts) });
+
         using var message = new HttpRequestMessage(HttpMethod.Post, _endpoint);
         switch (_authMode)
         {
@@ -137,11 +163,7 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
             JsonSerializer.Serialize(new
             {
                 model = request.ModelId,
-                messages = new[]
-                {
-                    new { role = "system", content = request.Instructions },
-                    new { role = "user", content = userContent }
-                }
+                messages
             }),
             Encoding.UTF8,
             "application/json");

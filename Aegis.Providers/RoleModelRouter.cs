@@ -118,6 +118,8 @@ public sealed class RoleModelRouter
         _auditEventStore = auditEventStore ?? throw new ArgumentNullException(nameof(auditEventStore));
     }
 
+    internal ModelRoster Roster => _roster;
+
     public async ValueTask<ModelRoleSelection> SelectAsync(
         ModelRoleRoutingRequest request,
         CancellationToken cancellationToken = default)
