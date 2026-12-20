@@ -24,6 +24,8 @@ public sealed class SqlServerExecutionGraphMigrator
         new("013_EncryptionKeyLifecycle", "Aegis.Persistence.Migrations.013_EncryptionKeyLifecycle.sql"),
         new("014_GraphOutboxPolicies", "Aegis.Persistence.Migrations.014_GraphOutboxPolicies.sql")
     ];
+    public static IReadOnlyList<string> ExpectedMigrationIds { get; } =
+        Array.AsReadOnly(Migrations.Select(migration => migration.Id).ToArray());
     private readonly string _connectionString;
 
     public SqlServerExecutionGraphMigrator(string connectionString)

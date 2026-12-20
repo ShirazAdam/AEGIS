@@ -1,4 +1,5 @@
 using Aegis.ExecutionGraph;
+using Aegis.Observability;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 
@@ -44,6 +45,7 @@ public sealed class GraphOutboxBackgroundService : BackgroundService
         foreach (var tenantId in _tenantIds)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            using var telemetry = OperationalTelemetry.Start("outbox.publish");
             try
             {
                 if (await _publisher.PublishNextAsync(
@@ -54,10 +56,16 @@ public sealed class GraphOutboxBackgroundService : BackgroundService
                     cancellationToken))
                 {
                     publishedCount++;
+                    telemetry.Complete("acknowledged");
+                }
+                else
+                {
+                    telemetry.Complete("empty");
                 }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
+                telemetry.Complete("stopped");
                 throw;
             }
             catch (Exception exception)

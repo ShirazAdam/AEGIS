@@ -1,5 +1,6 @@
 using System.Data;
 using Aegis.ExecutionGraph;
+using Aegis.Observability;
 using Microsoft.Data.SqlClient;
 
 namespace Aegis.Persistence;
@@ -44,6 +45,7 @@ public sealed class SqlServerGraphOutboxStore : IGraphOutboxStore
     public async ValueTask<GraphOutboxClaim?> ClaimAsync(
         Guid tenantId, string owner, TimeSpan leaseDuration, CancellationToken cancellationToken = default)
     {
+        using var telemetry = OperationalTelemetry.Start("outbox.claim");
         if (tenantId == Guid.Empty || string.IsNullOrWhiteSpace(owner) || owner.Length > 128)
         {
             throw new ArgumentException("A tenant and an owner of at most 128 characters are required.");
@@ -92,9 +94,11 @@ public sealed class SqlServerGraphOutboxStore : IGraphOutboxStore
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
+            telemetry.Complete("empty");
             return null;
         }
 
+        telemetry.Complete("leased");
         return new GraphOutboxClaim(
             new GraphOutboxMessage(reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2),
                 reader.GetDateTimeOffset(3), reader.GetString(4)),
@@ -119,6 +123,7 @@ public sealed class SqlServerGraphOutboxStore : IGraphOutboxStore
     private async ValueTask<bool> FinishAsync(
         Guid tenantId, Guid outboxId, Guid leaseToken, TimeSpan? delay, CancellationToken cancellationToken)
     {
+        using var telemetry = OperationalTelemetry.Start("outbox.transition");
         if (tenantId == Guid.Empty || outboxId == Guid.Empty || leaseToken == Guid.Empty)
         {
             throw new ArgumentException("Tenant, outbox and lease identifiers are required.");
@@ -137,6 +142,8 @@ public sealed class SqlServerGraphOutboxStore : IGraphOutboxStore
                 DeadLetterToken = CASE WHEN @RetrySeconds IS NOT NULL AND AttemptsInCycle >= @MaximumAttempts THEN NEWID() END,
                 DeadLetterReason = CASE WHEN @RetrySeconds IS NOT NULL AND AttemptsInCycle >= @MaximumAttempts THEN 'SinkFailure' END,
                 LeaseOwner = NULL, LeaseToken = NULL, LeaseUntil = NULL
+            OUTPUT CASE WHEN inserted.DeadLetteredAt IS NOT NULL THEN 'dead_letter'
+                        WHEN inserted.DeliveredAt IS NOT NULL THEN 'acknowledged' ELSE 'retry' END
             FROM dbo.ExecutionGraphOutbox o
             {{Scale}}
             WHERE TenantId = @TenantId AND OutboxId = @OutboxId AND DeliveredAt IS NULL AND DeadLetteredAt IS NULL
@@ -146,7 +153,9 @@ public sealed class SqlServerGraphOutboxStore : IGraphOutboxStore
         command.Parameters.Add("@OutboxId", SqlDbType.UniqueIdentifier).Value = outboxId;
         command.Parameters.Add("@LeaseToken", SqlDbType.UniqueIdentifier).Value = leaseToken;
         BindRetryPolicy(command, delay.HasValue ? checked((int)Math.Ceiling(delay.Value.TotalSeconds)) : null);
-        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+        var outcome = await command.ExecuteScalarAsync(cancellationToken) as string;
+        telemetry.Complete(outcome ?? "fenced");
+        return outcome is not null;
     }
 
     private void BindRetryPolicy(SqlCommand command, int? seconds)

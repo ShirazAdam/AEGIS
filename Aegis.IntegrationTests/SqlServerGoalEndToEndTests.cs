@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Data;
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -15,6 +17,7 @@ using Aegis.Audit;
 using Aegis.DataContext;
 using Aegis.ExecutionGraph;
 using Aegis.Governance;
+using Aegis.Observability;
 using Aegis.Orchestration;
 using Aegis.Orleans;
 using Aegis.Persistence;
@@ -61,6 +64,90 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
 
     public Task InitializeAsync() => new SqlServerExecutionGraphMigrator(_connectionString).MigrateAsync();
     public Task DisposeAsync() => Task.CompletedTask;
+
+    [GoalEndToEndSqlFact]
+    public async Task ReadinessChecksSchemaAndOrleansAndSnapshotsDoNotExposeTenantData()
+    {
+        var graph = new SqlServerExecutionGraph(_connectionString);
+        await graph.AddNodeAsync(ExecutionNode.Create(_tenant, ExecutionNodeType.Goal, "private fixture payload"));
+        await graph.AddNodeAsync(ExecutionNode.Create(_otherTenant, ExecutionNodeType.Goal, "outside allowlist"));
+        var store = new SqlServerGraphOutboxStore(_connectionString, maximumAttempts: 1);
+        var claim = Assert.IsType<GraphOutboxClaim>(await store.ClaimAsync(_tenant, "worker", TimeSpan.FromMinutes(1)));
+        Assert.True(await store.RetryAsync(_tenant, claim.Message.OutboxId, claim.LeaseToken, TimeSpan.Zero));
+        var observed = new ConcurrentDictionary<(string Instrument, string State), long>();
+        using var meter = new MeterListener();
+        meter.InstrumentPublished = (instrument, listener) =>
+        {
+            if (instrument.Meter.Name == AegisTelemetry.InstrumentationName && instrument is ObservableGauge<long>)
+            {
+                listener.EnableMeasurementEvents(instrument);
+            }
+        };
+        meter.SetMeasurementEventCallback<long>((instrument, measurement, tags, _) =>
+        {
+            foreach (var tag in tags)
+            {
+                if (tag.Key == "aegis.state" && tag.Value is string state)
+                {
+                    observed[(instrument.Name, state)] = measurement;
+                }
+            }
+        });
+        meter.Start();
+        var spans = new ConcurrentQueue<(string Name, KeyValuePair<string, object?>[] Tags)>();
+        using var activities = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == AegisTelemetry.InstrumentationName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            ActivityStopped = activity => spans.Enqueue((activity.OperationName, activity.TagObjects.ToArray()))
+        };
+        ActivitySource.AddActivityListener(activities);
+
+        await using var host = CreateHost(new ModelTransport(), monitoring: true);
+        using var client = CreateClient(host, _tenant, Subject);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/live")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/ready")).StatusCode);
+        using var deadline = new CancellationTokenSource(Deadline);
+        do
+        {
+            meter.RecordObservableInstruments();
+            if (observed.ContainsKey(("aegis.outbox.rows", "DeadLetter")))
+            {
+                break;
+            }
+            await Task.Delay(TimeSpan.FromMilliseconds(50), deadline.Token);
+        }
+        while (true);
+        Assert.Equal(1, observed[("aegis.outbox.rows", "DeadLetter")]);
+        Assert.Equal(0, observed[("aegis.outbox.rows", "Pending")]);
+        Assert.Contains(("aegis.goal.queue.rows", "Pending"), observed.Keys);
+        Assert.Contains(("aegis.provider.ledger.rows", "Uncertain"), observed.Keys);
+        await SubmitAsync(client);
+        var submission = Assert.Single(spans, span => span.Name == "goal.queue.submit");
+        var outcome = Assert.Single(submission.Tags);
+        Assert.Equal(new KeyValuePair<string, object?>("aegis.outcome", "accepted"), outcome);
+        Assert.Contains(spans, span => span.Name == "ops.snapshot");
+
+        await ExecuteSqlAsync("""
+            UPDATE dbo.AegisSchemaMigrations SET MigrationId = 'test-unexpected-migration'
+            WHERE MigrationId = '014_GraphOutboxPolicies';
+            """);
+        try
+        {
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/live")).StatusCode);
+            var notReady = await client.GetAsync("/health/ready");
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, notReady.StatusCode);
+            Assert.Equal("Unhealthy", await notReady.Content.ReadAsStringAsync());
+        }
+        finally
+        {
+            await ExecuteSqlAsync("""
+                UPDATE dbo.AegisSchemaMigrations SET MigrationId = '014_GraphOutboxPolicies'
+                WHERE MigrationId = 'test-unexpected-migration';
+                """);
+        }
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/ready")).StatusCode);
+    }
 
     [GoalEndToEndSqlFact]
     public async Task OutboxOperatorRoutesCanInspectRequeueAndPruneWithoutASink()
@@ -592,7 +679,8 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
     private SqlServerGoalWorkStore Store => new(_connectionString);
 
     private GoalHost CreateHost(ModelTransport transport, bool rotate = false, IExecutionProvider? provider = null,
-        bool providerOperations = false, string? responseKeyId = null, bool outboxOperators = false)
+        bool providerOperations = false, string? responseKeyId = null, bool outboxOperators = false,
+        bool monitoring = false)
     {
         var values = new Dictionary<string, string?>
         {
@@ -603,6 +691,7 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
             ["Aegis:GraphOutbox:OperatorEnabled"] = outboxOperators.ToString(),
             ["Aegis:GraphOutbox:RetentionEnabled"] = outboxOperators.ToString(),
             ["Aegis:GraphOutbox:TenantIds:0"] = _tenant.ToString("D"),
+            ["Aegis:Telemetry:SnapshotsEnabled"] = monitoring.ToString(),
             ["Aegis:ProviderOperations:Enabled"] = providerOperations.ToString(),
             ["Aegis:ProviderOperations:RetentionEnabled"] = providerOperations.ToString(),
             ["Aegis:Authentication:Authority"] = "",

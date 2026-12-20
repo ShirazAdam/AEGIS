@@ -13,6 +13,9 @@ using Aegis.Tools;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.IdentityModel.Tokens;
+using OpenTelemetry;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Trace;
 using Orleans.Configuration;
 using Orleans.Hosting;
 using Orleans.Storage;
@@ -35,6 +38,8 @@ if (args.Contains("--migrate-execution-graph", StringComparer.OrdinalIgnoreCase)
     await new SqlServerExecutionGraphMigrator(connectionString).MigrateAsync();
     return;
 }
+
+builder.AddOperationalMonitoring(connectionString);
 
 var authority = builder.Configuration["Aegis:Authentication:Authority"];
 var audience = builder.Configuration["Aegis:Authentication:Audience"];
@@ -246,6 +251,11 @@ if (builder.Configuration["key-maintenance"] is { } maintenance)
     try
     {
         var options = app.Configuration.GetSection("Aegis:KeyMaintenance");
+        var export = app.Configuration.GetValue<bool>("Aegis:Telemetry:ConsoleExporterEnabled");
+        using var traces = export ? Sdk.CreateTracerProviderBuilder()
+            .AddSource(AegisTelemetry.InstrumentationName).AddConsoleExporter().Build() : null;
+        using var metrics = export ? Sdk.CreateMeterProviderBuilder()
+            .AddMeter(AegisTelemetry.InstrumentationName).AddConsoleExporter().Build() : null;
         var result = await new SqlServerKeyMaintenance(connectionString, app.Configuration,
                 app.Services.GetRequiredService<IGrainStorageSerializer>())
             .RunAsync(maintenance, options["Store"] ?? "", options["KeyId"],
@@ -269,6 +279,7 @@ if (builder.Configuration["key-maintenance"] is { } maintenance)
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapGet("/", () => "Hello World!");
+app.MapOperationalMonitoring();
 if (!string.IsNullOrWhiteSpace(connectionString) &&
     app.Configuration.GetValue<bool>("Aegis:ProviderOperations:Enabled"))
 {

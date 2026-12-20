@@ -30,13 +30,11 @@ public sealed class InstrumentedAuditEventStore(IAuditEventStore innerStore) : I
         using var activity = AegisTelemetry.ActivitySource.StartActivity("audit.append");
         activity?.SetTag("aegis.audit.kind", auditEvent.Kind.ToString());
         activity?.SetTag("aegis.audit.phase", auditEvent.Phase.ToString());
-        activity?.SetTag("aegis.audit.name", auditEvent.Name);
 
         try
         {
             var persisted = await _innerStore.AppendAsync(auditEvent, cancellationToken).ConfigureAwait(false);
             AegisTelemetry.EventsAppended.Add(1);
-            activity?.SetTag("aegis.audit.sequence", persisted.SequenceNumber);
             return persisted;
         }
         catch (Exception exception)

@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using Aegis.Audit;
 using Aegis.ExecutionGraph;
+using Aegis.Observability;
 using Aegis.Orchestration;
 using Microsoft.Data.SqlClient;
 
@@ -151,6 +152,7 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
         TimeSpan leaseDuration,
         CancellationToken cancellationToken = default)
     {
+        using var telemetry = OperationalTelemetry.Start("goal.queue.claim");
         if (string.IsNullOrWhiteSpace(workerId) || workerId.Length > 128 ||
             workerId.Any(char.IsControl) ||
             leaseDuration < TimeSpan.FromSeconds(10) ||
@@ -214,6 +216,7 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
         }
 
         await transaction.CommitAsync(cancellationToken);
+        telemetry.Complete(claimed is null ? "empty" : "leased");
         return claimed;
     }
 

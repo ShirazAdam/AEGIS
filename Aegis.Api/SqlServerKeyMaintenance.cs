@@ -2,6 +2,7 @@ using System.Data;
 using System.Security.Cryptography;
 using System.Text;
 using Aegis.Audit;
+using Aegis.Observability;
 using Aegis.Orchestration;
 using Aegis.Orleans;
 using Aegis.Persistence;
@@ -54,6 +55,7 @@ public sealed class SqlServerKeyMaintenance(
         {
             throw new ArgumentException("Invalid maintenance operation, cursor, batch size or key identifier.");
         }
+        using var telemetry = OperationalTelemetry.Start(migrate ? "keys.migrate" : retire ? "keys.retire" : "keys.usage");
         var active = configuration[$"{section}:KeyId"];
         if (!IsKeyId(active) || (retire && string.Equals(active, keyId, StringComparison.Ordinal)))
         {
@@ -107,6 +109,7 @@ public sealed class SqlServerKeyMaintenance(
         {
             if (references > 0 || legacy > 0)
             {
+                telemetry.Complete("in_use");
                 throw new InvalidOperationException("Retirement refused: stored references or legacy state remain.");
             }
             await using var retireKey = new SqlCommand("""
@@ -137,6 +140,7 @@ public sealed class SqlServerKeyMaintenance(
                 }), token);
         }
         await transaction.CommitAsync(token);
+        telemetry.Complete(migrate && more ? "more" : "completed", migrate ? rewritten : count);
         return new(last, count, references, legacy, rewritten, more);
     }
 
