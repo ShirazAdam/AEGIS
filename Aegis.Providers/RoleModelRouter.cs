@@ -54,7 +54,8 @@ public sealed record ModelRouteCandidate(
     int PriorityPosition,
     string ProviderId,
     string ModelId,
-    ModelRouteCandidateOutcome Outcome);
+    ModelRouteCandidateOutcome Outcome,
+    int HistoryBudgetCharacters);
 
 public sealed record ModelRoleSelection
 {
@@ -139,7 +140,8 @@ public sealed class RoleModelRouter
                 cancellationToken.ThrowIfCancellationRequested();
                 var model = role.Priority[index];
                 var outcome = await EvaluateAsync(model, request, scope, cancellationToken);
-                candidates.Add(new ModelRouteCandidate(index + 1, model.ProviderId, model.ModelId, outcome));
+                candidates.Add(new ModelRouteCandidate(
+                    index + 1, model.ProviderId, model.ModelId, outcome, model.HistoryBudgetCharacters));
             }
 
             reasonCode = candidates.Any(candidate => candidate.Outcome == ModelRouteCandidateOutcome.Eligible)

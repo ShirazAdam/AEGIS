@@ -6,6 +6,7 @@ using Aegis.Audit;
 using Aegis.DataContext;
 using Aegis.ExecutionGraph;
 using Aegis.Governance;
+using Aegis.Orleans;
 using Aegis.Providers;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
@@ -29,6 +30,7 @@ public sealed class ModelRosterCompositionTests
             HttpRequestError.ConnectionError, "refused", new SocketException((int)SocketError.ConnectionRefused)));
         var foundry = new TransportHandler();
         var audit = new InMemoryAuditEventStore();
+        var history = new CapturingHistory();
         await using var host = new RosterHost(RosterSettings(), services =>
         {
             services.AddHttpClient(ModelRosterServiceCollectionExtensions.HttpClientName("laptop"))
@@ -36,6 +38,7 @@ public sealed class ModelRosterCompositionTests
             services.AddHttpClient(ModelRosterServiceCollectionExtensions.HttpClientName("foundry"))
                 .ConfigurePrimaryHttpMessageHandler(() => foundry);
             services.AddSingleton<IAuditEventStore>(audit);
+            services.AddSingleton<IConversationHistoryStore>(history);
             services.AddSingleton<IExecutionGraph>(new InMemoryExecutionGraph());
             services.AddSingleton<IPolicyEngine>(new StaticPolicyEngine([], [],
             [
@@ -58,6 +61,7 @@ public sealed class ModelRosterCompositionTests
             AgentId, AegisAgentRole.Planner, "Instructions", invocation);
 
         Assert.Equal("composed answer", result.Response.Output);
+        Assert.Equal(invocation.OperationId, Assert.Single(history.Exchanges).OperationId);
         Assert.Equal("foundry", result.Route.ProviderId);
         Assert.Equal(1, laptop.Calls);
         Assert.Null(laptop.ApiKey);
@@ -158,6 +162,28 @@ public sealed class ModelRosterCompositionTests
             builder.UseEnvironment(Environments.Production);
             builder.ConfigureLogging(logging => logging.SetMinimumLevel(LogLevel.Warning));
             builder.ConfigureServices(configure);
+        }
+    }
+
+    private sealed class CapturingHistory : IConversationHistoryStore
+    {
+        public List<ConversationExchange> Exchanges { get; } = [];
+
+        public Task<ConversationHistoryTurn[]> ReadAsync(Guid tenantId, Guid conversationId, Guid executionId) =>
+            Task.FromResult(Exchanges.SelectMany(exchange => new[]
+            {
+                new ConversationHistoryTurn(exchange.OperationId, exchange.ProviderId, exchange.ModelId,
+                    exchange.Classification, ConversationTurnRole.User, exchange.UserText, exchange.RequestedAt),
+                new ConversationHistoryTurn(exchange.OperationId, exchange.ProviderId, exchange.ModelId,
+                    exchange.Classification, ConversationTurnRole.Assistant, exchange.AssistantText, exchange.CompletedAt)
+            }).ToArray());
+
+        public Task AppendAsync(
+            Guid tenantId, Guid conversationId, Guid executionId, int expectedVersion, ConversationExchange exchange)
+        {
+            Assert.Equal(Exchanges.Count * 2, expectedVersion);
+            Exchanges.Add(exchange);
+            return Task.CompletedTask;
         }
     }
 

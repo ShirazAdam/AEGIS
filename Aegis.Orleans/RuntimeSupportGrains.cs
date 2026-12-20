@@ -35,14 +35,136 @@ public sealed class ConversationState
     [Id(4)] public long TurnCount { get; set; }
     [Id(5)] public Dictionary<string, RuntimeAgentSessionSnapshot> AgentSessions { get; set; } =
         new(StringComparer.Ordinal);
+    [Id(6)] public ProtectedConversationTurn[] History { get; set; } = [];
 }
 
 public sealed class ConversationGrain(
     [PersistentState("conversation", "AegisRuntime")] IPersistentState<ConversationState> state,
     IRuntimeOperationAuthorizer authorizer,
     IAuditEventStore auditStore,
+    ICurrentExecutionScopeAccessor scopeAccessor,
     IAgentSessionStateProtector sessionStateProtector) : Grain, IConversationGrain
 {
+    public async Task<ConversationHistoryTurn[]> GetHistoryAsync(Guid tenantId, Guid executionId)
+    {
+        var (keyTenantId, conversationId) = RuntimeGrainKey.Parse(this.GetPrimaryKeyString());
+        ValidateKey(tenantId, executionId, keyTenantId, conversationId);
+        return await authorizer.ExecuteAsync(
+            tenantId, executionId, RuntimeEntityKind.Conversation, conversationId, write: false,
+            async token =>
+            {
+                ValidateConversationState(state.State, tenantId, executionId, conversationId);
+                var scope = await scopeAccessor.GetCurrentScopeAsync(token);
+                if (scope is not { IsAuthenticated: true } || scope.TenantId != tenantId || scope.ExecutionId != executionId)
+                {
+                    throw new InvalidOperationException("A matching authenticated scope is required for conversation history.");
+                }
+
+                var history = state.State.History ?? [];
+                var result = new ConversationHistoryTurn[history.Length];
+                for (var index = 0; index < history.Length; index++)
+                {
+                    var turn = sessionStateProtector.UnprotectTurn(
+                        tenantId, conversationId, executionId, index, history[index]);
+                    var classification = turn.Classification == DataClassification.Unknown
+                        ? DataClassification.Restricted : turn.Classification;
+                    if (!Enum.IsDefined(classification) || classification > scope.MaximumDataClassification)
+                    {
+                        throw new InvalidOperationException("Conversation history exceeds the execution scope's clearance.");
+                    }
+
+                    result[index] = turn;
+                }
+
+                return result;
+            });
+    }
+
+    public async Task AppendExchangeAsync(Guid tenantId, Guid executionId, int expectedVersion, ConversationExchange exchange)
+    {
+        var (keyTenantId, conversationId) = RuntimeGrainKey.Parse(this.GetPrimaryKeyString());
+        ValidateKey(tenantId, executionId, keyTenantId, conversationId);
+        ArgumentNullException.ThrowIfNull(exchange);
+        if (expectedVersion < 0 || exchange.OperationId == Guid.Empty || !Enum.IsDefined(exchange.Classification) ||
+            string.IsNullOrWhiteSpace(exchange.ProviderId) || exchange.ProviderId.Length > 64 ||
+            string.IsNullOrWhiteSpace(exchange.ModelId) || exchange.ModelId.Length > 191 ||
+            string.IsNullOrWhiteSpace(exchange.UserText) || exchange.UserText.Length > 1_048_576 ||
+            exchange.AssistantText is null or { Length: > 4_194_304 } ||
+            exchange.RequestedAt == default || exchange.CompletedAt == default)
+        {
+            throw new ArgumentException("Invalid conversation exchange.", nameof(exchange));
+        }
+
+        await authorizer.ExecuteAsync(
+            tenantId, executionId, RuntimeEntityKind.Conversation, conversationId, write: true,
+            async token =>
+            {
+                var current = state.State;
+                ValidateConversationState(current, tenantId, executionId, conversationId);
+                var scope = await scopeAccessor.GetCurrentScopeAsync(token);
+                if (scope is not { IsAuthenticated: true } ||
+                    scope.TenantId != tenantId || scope.ExecutionId != executionId)
+                {
+                    throw new InvalidOperationException("A matching authenticated scope is required for conversation history.");
+                }
+
+                var classification = exchange.Classification == DataClassification.Unknown
+                    ? DataClassification.Restricted : exchange.Classification;
+                if (!Enum.IsDefined(classification) || classification > scope.MaximumDataClassification)
+                {
+                    throw new InvalidOperationException("The conversation exchange exceeds the execution scope's clearance.");
+                }
+
+                var history = current.History ?? [];
+                var indexes = history.Select((item, index) => (item, index))
+                    .Where(pair => pair.item.OperationId == exchange.OperationId)
+                    .Select(pair => pair.index)
+                    .ToArray();
+                if (indexes.Length > 0)
+                {
+                    if (indexes.Length != 2 || indexes[1] != indexes[0] + 1 ||
+                        sessionStateProtector.UnprotectExchange(
+                            tenantId, conversationId, executionId, indexes[0],
+                            [history[indexes[0]], history[indexes[1]]]) != exchange)
+                    {
+                        throw new InvalidOperationException("A conversation operation identifier cannot be reused.");
+                    }
+
+                    return false;
+                }
+
+                if (history.Length != expectedVersion)
+                {
+                    throw new InvalidOperationException("The conversation history has changed.");
+                }
+
+                var stored = sessionStateProtector.ProtectExchange(
+                    tenantId, conversationId, executionId, expectedVersion, exchange);
+                state.State = new ConversationState
+                {
+                    TenantId = tenantId,
+                    ConversationId = conversationId,
+                    ExecutionId = executionId,
+                    TurnCount = current.TurnCount,
+                    Version = current.Version,
+                    AgentSessions = ProtectAgentSessionsForStorage(current.AgentSessions, tenantId, conversationId, executionId),
+                    History = [.. history, .. stored]
+                };
+                try
+                {
+                    await state.WriteStateAsync();
+                }
+                catch
+                {
+                    state.State = current;
+                    DeactivateOnIdle();
+                    throw;
+                }
+
+                return true;
+            });
+    }
+
     public async Task<ConversationSnapshot> AppendTurnReferenceAsync(
         Guid tenantId,
         Guid executionId,
@@ -299,6 +421,7 @@ public sealed class ConversationGrain(
                     ExecutionId = executionId,
                     Version = current.Version,
                     TurnCount = current.TurnCount,
+                    History = current.History ?? [],
                     AgentSessions = protectedSessions
                 };
                 var operationId = StableRuntimeId.AgentSessionOperation(conversationId, agentId, nextVersion);

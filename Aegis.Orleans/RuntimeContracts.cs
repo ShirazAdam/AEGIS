@@ -82,6 +82,48 @@ public sealed record ConversationSnapshot(
     [property: Id(4)] IReadOnlyList<ConversationTurnReference> Turns);
 
 [GenerateSerializer]
+public enum ConversationTurnRole
+{
+    User,
+    Assistant
+}
+
+[GenerateSerializer]
+public sealed record ConversationHistoryTurn(
+    [property: Id(0)] Guid OperationId,
+    [property: Id(1)] string ProviderId,
+    [property: Id(2)] string ModelId,
+    [property: Id(3)] DataClassification Classification,
+    [property: Id(4)] ConversationTurnRole Role,
+    [property: Id(5)] string Text,
+    [property: Id(6)] DateTimeOffset RecordedAt);
+
+[GenerateSerializer]
+public sealed record ConversationExchange(
+    [property: Id(0)] Guid OperationId,
+    [property: Id(1)] string ProviderId,
+    [property: Id(2)] string ModelId,
+    [property: Id(3)] DataClassification Classification,
+    [property: Id(4)] string UserText,
+    [property: Id(5)] DateTimeOffset RequestedAt,
+    [property: Id(6)] string AssistantText,
+    [property: Id(7)] DateTimeOffset CompletedAt);
+
+[GenerateSerializer]
+public sealed record ProtectedConversationTurn(
+    [property: Id(0)] Guid OperationId,
+    [property: Id(1)] ConversationTurnRole Role,
+    [property: Id(2)] string Envelope);
+
+public interface IConversationHistoryStore
+{
+    Task<ConversationHistoryTurn[]> ReadAsync(Guid tenantId, Guid conversationId, Guid executionId);
+
+    Task AppendAsync(
+        Guid tenantId, Guid conversationId, Guid executionId, int expectedVersion, ConversationExchange exchange);
+}
+
+[GenerateSerializer]
 public sealed record RuntimeAgentSessionSnapshot(
     [property: Id(0)] Guid TenantId,
     [property: Id(1)] Guid ConversationId,
@@ -181,6 +223,10 @@ public interface ITaskGrain : IRuntimeEntityGrain
 
 public interface IConversationGrain : IGrainWithStringKey
 {
+    Task<ConversationHistoryTurn[]> GetHistoryAsync(Guid tenantId, Guid executionId);
+
+    Task AppendExchangeAsync(Guid tenantId, Guid executionId, int expectedVersion, ConversationExchange exchange);
+
     Task<ConversationSnapshot> AppendTurnReferenceAsync(
         Guid tenantId,
         Guid executionId,

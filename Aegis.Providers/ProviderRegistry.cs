@@ -177,14 +177,26 @@ public sealed class ProviderExecutionService
         _scopeManager = delegation?.ScopeManager;
     }
 
-    public async ValueTask<ProviderExecutionResponse> ExecuteAsync(
+    public ValueTask<ProviderExecutionResponse> ExecuteAsync(
         string providerId,
         string modelId,
         string agentId,
         AegisAgentRole agentRole,
         string instructions,
         AgentInvocationRequest invocation,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        ExecuteWithHistoryAsync(providerId, modelId, agentId, agentRole, instructions, invocation, [], false, cancellationToken);
+
+    internal async ValueTask<ProviderExecutionResponse> ExecuteWithHistoryAsync(
+        string providerId,
+        string modelId,
+        string agentId,
+        AegisAgentRole agentRole,
+        string instructions,
+        AgentInvocationRequest invocation,
+        IReadOnlyList<ProviderHistoryTurn> history,
+        bool historyOmitted,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(invocation);
         cancellationToken.ThrowIfCancellationRequested();
@@ -236,7 +248,7 @@ public sealed class ProviderExecutionService
                                 (boundary.Kind == GovernanceResourceKind.Model &&
                                  StringComparer.Ordinal.Equals(boundary.ResourceId, providerModelId)) ||
                                 IsRequestedDataContextBoundary(boundary, requestedAssetIds)),
-                            maximumDataClassification: invocation.ContextRequest is null
+                            maximumDataClassification: invocation.ContextRequest is null && history.Count == 0
                                 ? DataClassification.Public
                                 : scope.MaximumDataClassification));
                     var context = await CreateContextAsync(
@@ -251,7 +263,9 @@ public sealed class ProviderExecutionService
                         agentRole,
                         instructions,
                         invocation.Input,
-                        context);
+                        context,
+                        history,
+                        historyOmitted);
                     var inputHash = HashInput(providerRequest);
                     var key = new ProviderOperationKey(scope.TenantId, scope.ExecutionId, invocation.OperationId);
 
@@ -596,8 +610,10 @@ public sealed class ProviderExecutionService
         var bytes = JsonSerializer.SerializeToUtf8Bytes(new
         {
             request.Input,
-            request.Instructions,
-            request.Context
+            request.SystemText,
+            request.Context,
+            historyTurnCount = request.History.Count,
+            historySha256 = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(request.History)))
         });
         return Convert.ToHexString(SHA256.HashData(bytes));
     }

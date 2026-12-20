@@ -66,6 +66,44 @@ public sealed class OrleansRuntimeTests : IAsyncLifetime
     public Task DisposeAsync() => _cluster.DisposeAsync().AsTask();
 
     [Fact]
+    public async Task EncryptedHistoryIsScopedIdempotentAndIndependentOfAgentSessions()
+    {
+        var tenant = _scope.TenantId;
+        var execution = _scope.ExecutionId;
+        var conversation = Guid.NewGuid();
+        var grain = _cluster.GrainFactory.GetGrain<IConversationGrain>(RuntimeGrainKey.Create(tenant, conversation));
+        var exchange = new ConversationExchange(Guid.NewGuid(), "laptop", "model", DataClassification.Public,
+            "private question", DateTimeOffset.UnixEpoch, "private answer", DateTimeOffset.UnixEpoch);
+        Assert.Empty(await grain.GetHistoryAsync(tenant, execution));
+        await grain.AppendExchangeAsync(tenant, execution, 0, exchange);
+        await grain.SaveAgentSessionAsync(tenant, execution, "agent", 0, """{"separate":true}""", DateTimeOffset.UtcNow);
+        await grain.AppendExchangeAsync(tenant, execution, 0, exchange);
+        var savedTurns = await grain.GetHistoryAsync(tenant, execution);
+        Assert.Equal(2, savedTurns.Length);
+        Assert.Equal([ConversationTurnRole.User, ConversationTurnRole.Assistant], savedTurns.Select(turn => turn.Role));
+        Assert.Equal([exchange.UserText, exchange.AssistantText], savedTurns.Select(turn => turn.Text));
+        var state = Assert.Single(RuntimeTestServices.ReadStates<ConversationState>("conversation"),
+            item => item.ConversationId == conversation);
+        Assert.Equal(2, state.History.Length);
+        Assert.All(state.History, stored =>
+        {
+            Assert.DoesNotContain(exchange.UserText, stored.Envelope);
+            Assert.DoesNotContain(exchange.AssistantText, stored.Envelope);
+        });
+        await Assert.ThrowsAsync<InvalidOperationException>(() => grain.GetHistoryAsync(Guid.NewGuid(), execution));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => grain.GetHistoryAsync(tenant, Guid.NewGuid()));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            grain.AppendExchangeAsync(tenant, execution, 0, exchange with { AssistantText = "different" }));
+        var restricted = exchange with { OperationId = Guid.NewGuid(), Classification = DataClassification.Internal };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => grain.AppendExchangeAsync(tenant, execution, 2, restricted));
+        var second = restricted with { OperationId = Guid.NewGuid(), Classification = DataClassification.Public };
+        await Assert.ThrowsAsync<InvalidOperationException>(() => grain.AppendExchangeAsync(tenant, Guid.NewGuid(), 1, second));
+        await grain.AppendExchangeAsync(tenant, execution, 2, second);
+        Assert.Equal(4, (await grain.GetHistoryAsync(tenant, execution)).Length);
+        Assert.Equal("""{"separate":true}""", (await grain.GetAgentSessionAsync(tenant, execution, "agent"))!.SerialisedState);
+    }
+
+    [Fact]
     public async Task GoalDispatchGrainRequiresCurrentTenantScopedLease()
     {
         var workId = Guid.NewGuid();

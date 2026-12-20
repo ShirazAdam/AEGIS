@@ -9,8 +9,10 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Aegis.Agents;
 using Aegis.Api;
 using Aegis.Audit;
+using Aegis.DataContext;
 using Aegis.Governance;
 using Aegis.Orchestration;
 using Aegis.Orleans;
@@ -57,6 +59,81 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
 
     public Task InitializeAsync() => new SqlServerExecutionGraphMigrator(_connectionString).MigrateAsync();
     public Task DisposeAsync() => Task.CompletedTask;
+
+    [GoalEndToEndSqlFact]
+    public async Task RosterHistorySurvivesSiloRestartAndKeyRotationWithoutPlaintext()
+    {
+        var conversation = Guid.NewGuid();
+        var execution = Guid.NewGuid();
+        var first = new AgentInvocationRequest(_tenant, execution, conversation, "Private initial request");
+        await using (var host = CreateHost(new ModelTransport(), conversation: conversation))
+        {
+            using var scope = host.Services.GetRequiredService<ExecutionScopeContext>()
+                .Enter(await ResolveAsync(host.Services, Subject));
+            await host.Services.GetRequiredService<RoleRoutedModelExecutor>().ExecuteAsync(
+                new("planning", DataClassification.Internal), "goal-worker", AegisAgentRole.Planner, "Plan", first);
+            await AssertStoredHistoryAsync("old-key");
+        }
+
+        var transport = new ModelTransport();
+        await using var restarted = CreateHost(transport, rotate: true, conversation: conversation);
+        var history = restarted.Services.GetRequiredService<IConversationHistoryStore>();
+        var scopes = restarted.Services.GetRequiredService<ExecutionScopeContext>();
+        using (scopes.Enter(await ResolveAsync(restarted.Services, OtherSubject)))
+        {
+            await Assert.ThrowsAsync<AuthorisationDeniedException>(() =>
+                history.ReadAsync(_tenant, conversation, execution));
+        }
+
+        using var owner = scopes.Enter(await ResolveAsync(restarted.Services, Subject));
+        var savedTurns = await history.ReadAsync(_tenant, conversation, execution);
+        Assert.Equal([ConversationTurnRole.User, ConversationTurnRole.Assistant], savedTurns.Select(turn => turn.Role));
+        Assert.All(savedTurns, turn =>
+        {
+            Assert.Equal(first.OperationId, turn.OperationId);
+            Assert.Equal(DataClassification.Internal, turn.Classification);
+        });
+        await history.AppendAsync(_tenant, conversation, execution, 0,
+            new ConversationExchange(first.OperationId, Provider, Model, DataClassification.Internal,
+                savedTurns[0].Text, savedTurns[0].RecordedAt, savedTurns[1].Text, savedTurns[1].RecordedAt));
+        var executor = restarted.Services.GetRequiredService<RoleRoutedModelExecutor>();
+        var duplicate = await Assert.ThrowsAsync<ProviderExecutionException>(() => executor.ExecuteAsync(
+            new("planning", DataClassification.Public), "goal-worker", AegisAgentRole.Planner, "Plan", first).AsTask());
+        Assert.Equal("DuplicateOperation", duplicate.ErrorCode);
+        var result = await executor.ExecuteAsync(new("planning", DataClassification.Public),
+            "goal-worker", AegisAgentRole.Planner, "Plan", new(_tenant, execution, conversation, "Continue"));
+        Assert.Equal(DataClassification.Internal, result.Selection.DataClassification);
+        using var body = JsonDocument.Parse(Assert.Single(transport.Requests));
+        Assert.Equal(["Plan", first.Input, Answer, "Continue"], body.RootElement.GetProperty("messages")
+            .EnumerateArray().Select(message => message.GetProperty("content").GetString()));
+        Assert.Equal(4, (await history.ReadAsync(_tenant, conversation, execution)).Length);
+        await AssertStoredHistoryAsync("new-key");
+        var events = await new SqlServerAuditEventStore(_connectionString).GetExecutionEventsAsync(_tenant, execution);
+        Assert.DoesNotContain(first.Input, JsonSerializer.Serialize(events));
+        Assert.DoesNotContain(Answer, JsonSerializer.Serialize(events));
+
+        async Task<ExecutionScope> ResolveAsync(IServiceProvider services, string subject)
+        {
+            using var identity = services.GetRequiredService<ExecutionIdentityAccessor>()
+                .Enter(new ExecutionIdentity(_tenant, subject, GovernanceActorKind.Human, subject));
+            return await services.GetRequiredService<IScopeManager>()
+                .ResolveForExecutionAsync(_tenant, subject, execution);
+        }
+
+        async Task AssertStoredHistoryAsync(string keyId)
+        {
+            await using var connection = new SqlConnection(_connectionString);
+            await connection.OpenAsync();
+            await using var command = new SqlCommand(
+                "SELECT PayloadBinary FROM dbo.OrleansStorage WHERE ServiceId = @service", connection);
+            command.Parameters.Add("@service", SqlDbType.NVarChar, 150).Value = _serviceId;
+            var bytes = Assert.IsType<byte[]>(await command.ExecuteScalarAsync());
+            var stored = Encoding.UTF8.GetString(bytes);
+            Assert.Contains(keyId, stored);
+            Assert.DoesNotContain(first.Input, stored);
+            Assert.DoesNotContain(Answer, stored);
+        }
+    }
 
     [GoalEndToEndSqlFact]
     public async Task SubmitsDispatchesAndRetrievesEncryptedResponsesAcrossKeyRotation()
@@ -282,7 +359,7 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
 
     private SqlServerGoalWorkStore Store => new(_connectionString);
 
-    private GoalHost CreateHost(ModelTransport transport, bool rotate = false)
+    private GoalHost CreateHost(ModelTransport transport, bool rotate = false, Guid? conversation = null)
     {
         var values = new Dictionary<string, string?>
         {
@@ -311,7 +388,7 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
             values["Aegis:GoalResponses:PreviousKeys:0:Key"] = _oldKey;
         }
 
-        var permissions = new[]
+        var permissions = new List<(string Action, string Kind, string Id)>
         {
             (GovernanceActions.AccessData, "ExecutionEntity", "goal.response"),
             (GovernanceActions.ManageExecution, "ExecutionEntity", "goal.submit"),
@@ -320,6 +397,32 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
             (GovernanceActions.InvokeTool, "Tool", "goal.metrics"),
             (GovernanceActions.SelectModel, "Model", $"{Provider}/{Model}")
         };
+        if (conversation is { } conversationId)
+        {
+            values.Remove("Aegis:ModelProvider:ProviderId");
+            values.Remove("Aegis:ModelProvider:Endpoint");
+            values.Remove("Aegis:ModelProvider:ApiKey");
+            values.Remove("Aegis:ModelProvider:ModelIds:0");
+            values["Aegis:AgentSessions:KeyId"] = rotate ? "new-key" : "old-key";
+            values["Aegis:AgentSessions:Key"] = rotate ? _newKey : _oldKey;
+            if (rotate)
+            {
+                values["Aegis:AgentSessions:PreviousKeys:0:KeyId"] = "old-key";
+                values["Aegis:AgentSessions:PreviousKeys:0:Key"] = _oldKey;
+            }
+            values["Aegis:ModelRoster:Roles:0:Name"] = "planning";
+            values["Aegis:ModelRoster:Roles:0:Priority:0"] = $"{Provider}/{Model}";
+            values["Aegis:ModelRoster:Providers:0:Id"] = Provider;
+            values["Aegis:ModelRoster:Providers:0:Kind"] = "Local";
+            values["Aegis:ModelRoster:Providers:0:Endpoint"] = "http://localhost:11434/v1/chat/completions";
+            values["Aegis:ModelRoster:Providers:0:AuthMode"] = "None";
+            values["Aegis:ModelRoster:Providers:0:Models:0:Id"] = Model;
+            values["Aegis:ModelRoster:Providers:0:Models:0:Roles:0"] = "planning";
+            values["Aegis:ModelRoster:Providers:0:Models:0:MaximumDataClassification"] = "Internal";
+            values["Aegis:Authorization:Grants:0:MaximumDataClassification"] = "Internal";
+            permissions.Add((GovernanceActions.AccessData, "ExecutionEntity", $"Conversation:{conversationId:D}"));
+            permissions.Add((GovernanceActions.ManageExecution, "ExecutionEntity", $"Conversation:{conversationId:D}"));
+        }
         var identities = new[] { (_tenant, Subject), (_tenant, OtherSubject), (_otherTenant, Subject) };
         for (var index = 0; index < identities.Length; index++)
         {
@@ -327,7 +430,7 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
             values[$"{prefix}:TenantId"] = identities[index].Item1.ToString("D");
             values[$"{prefix}:SubjectId"] = identities[index].Item2;
             values[$"{prefix}:MaximumAgentDelegationDepth"] = "1";
-            var count = index == 0 ? permissions.Length : 1;
+            var count = index == 0 ? permissions.Count : 1;
             for (var permission = 0; permission < count; permission++)
             {
                 var (action, kind, id) = permissions[permission];
@@ -537,6 +640,8 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
                     };
                 });
                 services.AddHttpClient<OpenAiCompatibleProvider>()
+                    .ConfigurePrimaryHttpMessageHandler(() => transport);
+                services.AddHttpClient(ModelRosterServiceCollectionExtensions.HttpClientName(Provider))
                     .ConfigurePrimaryHttpMessageHandler(() => transport);
                 services.AddSingleton<GoalTextMetricsTool>();
                 services.AddSingleton<GoalWorkDispatcher>();

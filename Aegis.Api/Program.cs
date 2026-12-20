@@ -148,6 +148,7 @@ if (modelRosterConfigured && modelProviderSection.Exists())
 if (modelRosterConfigured)
 {
     builder.Services.AddAegisModelRoster(builder.Configuration);
+    builder.Services.AddSingleton<IConversationHistoryStore, OrleansConversationHistoryStore>();
 }
 else if (modelProviderSection.Exists())
 {

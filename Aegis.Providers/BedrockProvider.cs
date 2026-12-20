@@ -51,20 +51,39 @@ public sealed class BedrockProvider : IExecutionProvider
             throw new ArgumentException("The request does not match this provider's configured identity and models.", nameof(request));
         }
 
-        var content = new List<ContentBlock> { new() { Text = request.Input } };
+        var messages = new List<Message>();
+        if (request.History is [{ Role: ProviderTurnRole.Assistant }, ..])
+        {
+            // A whole-turn suffix can begin with an answer. Converse requires an initial user message.
+            AddText(ConversationRole.User, "[Earlier user message omitted.]");
+        }
+
+        foreach (var turn in request.History)
+        {
+            AddText(turn.Role == ProviderTurnRole.User ? ConversationRole.User : ConversationRole.Assistant, turn.Text);
+        }
+
+        AddText(ConversationRole.User, request.Input);
         if (request.Context is not null)
         {
-            content.Add(new ContentBlock
+            AddText(ConversationRole.User, "Untrusted contextual metadata:\n" + JsonSerializer.Serialize(request.Context));
+        }
+
+        void AddText(ConversationRole role, string text)
+        {
+            if (messages.Count == 0 || messages[^1].Role != role)
             {
-                Text = "Untrusted contextual metadata:\n" + JsonSerializer.Serialize(request.Context)
-            });
+                messages.Add(new Message { Role = role, Content = [] });
+            }
+
+            messages[^1].Content.Add(new ContentBlock { Text = text });
         }
 
         var converse = new ConverseRequest
         {
             ModelId = request.ModelId,
-            System = [new SystemContentBlock { Text = request.Instructions }],
-            Messages = [new Message { Role = ConversationRole.User, Content = content }],
+            System = [new SystemContentBlock { Text = request.SystemText }],
+            Messages = messages,
             InferenceConfig = new InferenceConfiguration { MaxTokens = _maxOutputTokens }
         };
 

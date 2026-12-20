@@ -1,4 +1,5 @@
 using System.Security.Claims;
+using Aegis.DataContext;
 using Aegis.Governance;
 using Microsoft.AspNetCore.Http;
 
@@ -161,6 +162,12 @@ public sealed class ConfiguredExecutionGrants : IExecutionScopeGrantResolver, IP
                 continue;
             }
 
+            if (!Enum.TryParse<DataClassification>(entry.MaximumDataClassification, out var ceiling) ||
+                ceiling == DataClassification.Unknown || Enum.GetName(ceiling) != entry.MaximumDataClassification)
+            {
+                throw new InvalidOperationException("Execution grants require a named, known data classification ceiling.");
+            }
+
             var grant = new ExecutionScopeGrant(
                 identity,
                 permissions: permissions,
@@ -169,7 +176,8 @@ public sealed class ConfiguredExecutionGrants : IExecutionScopeGrantResolver, IP
                     .Select(permission => new GovernanceResourceBoundary(
                         permission.ResourceKind,
                         permission.ResourceId!)),
-                maximumAgentDelegationDepth: entry.MaximumAgentDelegationDepth);
+                maximumAgentDelegationDepth: entry.MaximumAgentDelegationDepth,
+                maximumDataClassification: ceiling);
             if (!grants.TryAdd((tenantId, entry.SubjectId), grant))
             {
                 throw new InvalidOperationException("Duplicate tenant and subject entries are not allowed in configured execution grants.");
@@ -205,6 +213,7 @@ public sealed class ConfiguredExecutionGrants : IExecutionScopeGrantResolver, IP
         public string TenantId { get; set; } = string.Empty;
         public string SubjectId { get; set; } = string.Empty;
         public int MaximumAgentDelegationDepth { get; set; }
+        public string MaximumDataClassification { get; set; } = nameof(DataClassification.Public);
         public ConfiguredPermission[]? Permissions { get; set; }
     }
 

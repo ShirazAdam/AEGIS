@@ -54,6 +54,7 @@ public sealed class ModelRosterModelOptions
     public string? Description { get; set; }
     public List<string> Roles { get; set; } = [];
     public string? MaximumDataClassification { get; set; }
+    public int? HistoryBudgetCharacters { get; set; }
     public string? Family { get; set; }
     public long? ContextWindowTokens { get; set; }
     public int? LatencyMilliseconds { get; set; }
@@ -92,7 +93,8 @@ public sealed record ModelRosterModel(
     string? Description,
     DataClassification MaximumDataClassification,
     ModelCapability Capability,
-    ModelCostQuote? CostCap)
+    ModelCostQuote? CostCap,
+    int HistoryBudgetCharacters)
 {
     public string RouteId => $"{ProviderId}/{ModelId}";
 }
@@ -112,6 +114,7 @@ public sealed class ModelRoster
     public const int MaximumModels = 256;
     public const int MaximumRoles = 64;
     public const int MaximumRoutesPerRole = 32;
+    public const int DefaultHistoryBudgetCharacters = 16_384;
 
     private static readonly string[] InlineSecretKeys =
         ["ApiKey", "Key", "Secret", "ClientSecret", "Password", "Token", "Credential", "ConnectionString",
@@ -425,6 +428,12 @@ public sealed class ModelRoster
             throw Invalid($"Model '{routeId}' MaximumDataClassification cannot be Unknown.");
         }
 
+        var historyBudget = model.HistoryBudgetCharacters ?? DefaultHistoryBudgetCharacters;
+        if (historyBudget is < 0 or > 1_048_576)
+        {
+            throw Invalid($"Model '{routeId}' HistoryBudgetCharacters must be between 0 and 1048576.");
+        }
+
         var family = model.Family is null
             ? ModelFamily.Other
             : ParseEnum<ModelFamily>(model.Family, $"model '{routeId}' Family");
@@ -460,7 +469,8 @@ public sealed class ModelRoster
             model.Description,
             classification,
             capability,
-            costCap);
+            costCap,
+            historyBudget);
     }
 
     private static ModelCostQuote? Cost(ModelRosterCostOptions? cost, string routeId, string name)

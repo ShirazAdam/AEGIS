@@ -8,6 +8,15 @@ namespace Aegis.Orleans;
 
 public interface IAgentSessionStateProtector
 {
+    ProtectedConversationTurn[] ProtectExchange(
+        Guid tenantId, Guid conversationId, Guid executionId, int position, ConversationExchange exchange);
+
+    ConversationHistoryTurn UnprotectTurn(
+        Guid tenantId, Guid conversationId, Guid executionId, int position, ProtectedConversationTurn stored);
+
+    ConversationExchange UnprotectExchange(
+        Guid tenantId, Guid conversationId, Guid executionId, int position, IReadOnlyList<ProtectedConversationTurn> stored);
+
     string Protect(
         Guid tenantId,
         Guid conversationId,
@@ -154,6 +163,103 @@ public sealed class AgentSessionStateProtector : IAgentSessionStateProtector
                 snapshot.AgentId,
                 snapshot.Version,
                 serialisedState);
+    }
+
+    public ProtectedConversationTurn[] ProtectExchange(
+        Guid tenantId, Guid conversationId, Guid executionId, int position, ConversationExchange exchange)
+    {
+        ArgumentNullException.ThrowIfNull(exchange);
+        return
+        [
+            ProtectTurn(tenantId, conversationId, executionId, position, new ConversationHistoryTurn(
+                exchange.OperationId, exchange.ProviderId, exchange.ModelId, exchange.Classification,
+                ConversationTurnRole.User, exchange.UserText, exchange.RequestedAt)),
+            ProtectTurn(tenantId, conversationId, executionId, position + 1, new ConversationHistoryTurn(
+                exchange.OperationId, exchange.ProviderId, exchange.ModelId, exchange.Classification,
+                ConversationTurnRole.Assistant, exchange.AssistantText, exchange.CompletedAt))
+        ];
+    }
+
+    public ConversationHistoryTurn UnprotectTurn(
+        Guid tenantId, Guid conversationId, Guid executionId, int position, ProtectedConversationTurn stored)
+    {
+        var binding = TurnBinding(tenantId, conversationId, executionId, position, stored.OperationId, stored.Role);
+        var payload = JsonSerializer.Deserialize<AesGcmProtectedPayload>(stored.Envelope)
+            ?? throw new CryptographicException("Missing conversation history envelope.");
+        var plaintext = _keyRing.Unprotect(payload, binding, (1_048_576 + 4_194_304) * 6 + 4096);
+        try
+        {
+            var turn = JsonSerializer.Deserialize<ConversationHistoryTurn>(plaintext);
+            return turn is not null &&
+                   turn.OperationId == stored.OperationId &&
+                   turn.Role == stored.Role &&
+                   Enum.IsDefined(turn.Role)
+                ? turn
+                : throw new CryptographicException("Invalid conversation history turn identity.");
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plaintext);
+        }
+    }
+
+    public ConversationExchange UnprotectExchange(
+        Guid tenantId, Guid conversationId, Guid executionId, int position, IReadOnlyList<ProtectedConversationTurn> stored)
+    {
+        if (stored.Count != 2 ||
+            stored[0].Role != ConversationTurnRole.User ||
+            stored[1].Role != ConversationTurnRole.Assistant ||
+            stored[0].OperationId != stored[1].OperationId)
+        {
+            throw new CryptographicException("Invalid conversation history exchange.");
+        }
+
+        var user = UnprotectTurn(tenantId, conversationId, executionId, position, stored[0]);
+        var assistant = UnprotectTurn(tenantId, conversationId, executionId, position + 1, stored[1]);
+        if (user.ProviderId != assistant.ProviderId || user.ModelId != assistant.ModelId ||
+            user.Classification != assistant.Classification)
+        {
+            throw new CryptographicException("Conversation exchange metadata does not match.");
+        }
+
+        return new ConversationExchange(user.OperationId, user.ProviderId, user.ModelId, user.Classification,
+            user.Text, user.RecordedAt, assistant.Text, assistant.RecordedAt);
+    }
+
+    private ProtectedConversationTurn ProtectTurn(
+        Guid tenantId, Guid conversationId, Guid executionId, int position, ConversationHistoryTurn turn)
+    {
+        if (turn.OperationId == Guid.Empty || !Enum.IsDefined(turn.Role) ||
+            string.IsNullOrWhiteSpace(turn.ProviderId) || string.IsNullOrWhiteSpace(turn.ModelId) ||
+            string.IsNullOrWhiteSpace(turn.Text) || turn.RecordedAt == default ||
+            turn.Text.Length > (turn.Role == ConversationTurnRole.User ? 1_048_576 : 4_194_304))
+        {
+            throw new ArgumentException("Invalid conversation history turn.", nameof(turn));
+        }
+
+        var binding = TurnBinding(tenantId, conversationId, executionId, position, turn.OperationId, turn.Role);
+        var plaintext = JsonSerializer.SerializeToUtf8Bytes(turn);
+        try
+        {
+            return new(turn.OperationId, turn.Role, JsonSerializer.Serialize(_keyRing.Protect(plaintext, binding)));
+        }
+        finally
+        {
+            CryptographicOperations.ZeroMemory(plaintext);
+        }
+    }
+
+    private static byte[] TurnBinding(
+        Guid tenantId, Guid conversationId, Guid executionId, int position, Guid operationId, ConversationTurnRole role)
+    {
+        if (tenantId == Guid.Empty || conversationId == Guid.Empty || executionId == Guid.Empty ||
+            operationId == Guid.Empty || position < 0 || !Enum.IsDefined(role))
+        {
+            throw new ArgumentException("Invalid conversation history binding.");
+        }
+
+        return Encoding.UTF8.GetBytes(FormattableString.Invariant(
+            $"Aegis.ConversationTurn.v1:{tenantId:N}:{conversationId:N}:{executionId:N}:{position}:{operationId:N}:{role}"));
     }
 
     private static byte[] AssociatedData(

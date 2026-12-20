@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text.Json.Nodes;
+using Aegis.DataContext;
 using Aegis.Orleans;
 using Microsoft.Extensions.Configuration;
 
@@ -7,6 +8,34 @@ namespace Aegis.IntegrationTests;
 
 public sealed class AgentSessionStateProtectorTests
 {
+    [Fact]
+    public void ProtectedExchangeBindsScopeOperationAndPositionAndRequiresRetainedKey()
+    {
+        var tenant = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        var execution = Guid.NewGuid();
+        var exchange = new ConversationExchange(Guid.NewGuid(), "provider", "model", DataClassification.Restricted,
+            "private question", DateTimeOffset.UnixEpoch, "private answer", DateTimeOffset.UnixEpoch);
+        var oldKey = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+        var encrypted = CreateProtector("old", oldKey).ProtectExchange(tenant, conversation, execution, 0, exchange);
+        var rotated = CreateProtector("new", null, ("old", oldKey));
+        Assert.Equal(exchange, rotated.UnprotectExchange(tenant, conversation, execution, 0, encrypted));
+        Assert.ThrowsAny<CryptographicException>(() =>
+            CreateProtector().UnprotectExchange(tenant, conversation, execution, 0, encrypted));
+        Assert.ThrowsAny<CryptographicException>(() =>
+            rotated.UnprotectExchange(Guid.NewGuid(), conversation, execution, 0, encrypted));
+        Assert.ThrowsAny<CryptographicException>(() =>
+            rotated.UnprotectExchange(tenant, Guid.NewGuid(), execution, 0, encrypted));
+        Assert.ThrowsAny<CryptographicException>(() =>
+            rotated.UnprotectExchange(tenant, conversation, Guid.NewGuid(), 0, encrypted));
+        Assert.ThrowsAny<CryptographicException>(() =>
+            rotated.UnprotectExchange(tenant, conversation, execution, 1, encrypted));
+        Assert.ThrowsAny<CryptographicException>(() =>
+            rotated.UnprotectTurn(tenant, conversation, execution, 0, encrypted[0] with { OperationId = Guid.NewGuid() }));
+        Assert.ThrowsAny<CryptographicException>(() =>
+            rotated.UnprotectTurn(tenant, conversation, execution, 1, encrypted[0]));
+    }
+
     [Fact]
     public void ProtectStoresCiphertextAndBindsEverySessionIdentityField()
     {

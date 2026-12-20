@@ -139,6 +139,17 @@ public sealed record ProviderCapabilities
         };
 }
 
+public enum ProviderTurnRole
+{
+    User,
+    Assistant
+}
+
+public sealed record ProviderHistoryTurn(ProviderTurnRole Role, string Text)
+{
+    public override string ToString() => Role.ToString();
+}
+
 public sealed record ProviderExecutionRequest
 {
     public Guid TenantId { get; }
@@ -151,6 +162,11 @@ public sealed record ProviderExecutionRequest
     public string Instructions { get; }
     public string Input { get; }
     public DataContextDocument? Context { get; }
+    public IReadOnlyList<ProviderHistoryTurn> History { get; }
+    public bool HistoryOmitted { get; }
+    public string SystemText => HistoryOmitted
+        ? Instructions + "\nOlder conversation turns were omitted to fit the history allowance."
+        : Instructions;
 
     public ProviderExecutionRequest(
         Guid tenantId,
@@ -162,7 +178,9 @@ public sealed record ProviderExecutionRequest
         AegisAgentRole agentRole,
         string instructions,
         string input,
-        DataContextDocument? context = null)
+        DataContextDocument? context = null,
+        IEnumerable<ProviderHistoryTurn>? history = null,
+        bool historyOmitted = false)
     {
         if (tenantId == Guid.Empty || executionId == Guid.Empty || operationId == Guid.Empty)
         {
@@ -203,7 +221,16 @@ public sealed record ProviderExecutionRequest
         Instructions = instructions;
         Input = input;
         Context = context;
+        History = (history ?? []).ToArray().AsReadOnly();
+        if (History.Any(turn => turn?.Text is null || !Enum.IsDefined(turn.Role)))
+        {
+            throw new ArgumentException("History requires text and a user or assistant role.", nameof(history));
+        }
+
+        HistoryOmitted = historyOmitted;
     }
+
+    public override string ToString() => $"Provider request {OperationId:D}";
 }
 
 public sealed record ProviderExecutionResponse

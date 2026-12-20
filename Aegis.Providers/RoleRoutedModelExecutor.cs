@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using Aegis.Agents;
 using Aegis.Audit;
 using Aegis.Governance;
+using Aegis.Orleans;
 
 namespace Aegis.Providers;
 
@@ -75,17 +76,20 @@ public sealed class RoleRoutedModelExecutor
     private readonly ProviderExecutionService _executionService;
     private readonly ICurrentExecutionScopeAccessor _scopeAccessor;
     private readonly IAuditEventStore _auditEventStore;
+    private readonly IConversationHistoryStore _historyStore;
 
     public RoleRoutedModelExecutor(
         RoleModelRouter router,
         ProviderExecutionService executionService,
         ICurrentExecutionScopeAccessor scopeAccessor,
-        IAuditEventStore auditEventStore)
+        IAuditEventStore auditEventStore,
+        IConversationHistoryStore historyStore)
     {
         _router = router ?? throw new ArgumentNullException(nameof(router));
         _executionService = executionService ?? throw new ArgumentNullException(nameof(executionService));
         _scopeAccessor = scopeAccessor ?? throw new ArgumentNullException(nameof(scopeAccessor));
         _auditEventStore = auditEventStore ?? throw new ArgumentNullException(nameof(auditEventStore));
+        _historyStore = historyStore ?? throw new ArgumentNullException(nameof(historyStore));
     }
 
     public async ValueTask<RoleRoutedExecutionResult> ExecuteAsync(
@@ -108,16 +112,24 @@ public sealed class RoleRoutedModelExecutor
                 "A trusted, authenticated execution scope matching the invocation is required.");
         }
 
-        // Projected context may contain data up to the scope ceiling, so the route must be permitted to receive it.
-        if (invocation.ContextRequest is not null)
+        cancellationToken.ThrowIfCancellationRequested();
+        var requestedAt = DateTimeOffset.UtcNow;
+        var history = await _historyStore.ReadAsync(invocation.TenantId, invocation.ConversationId, invocation.ExecutionId);
+        var classification = invocation.ContextRequest is null
+            ? routing.DataClassification
+            : ModelDataClassification.Higher(routing.DataClassification, scope.MaximumDataClassification);
+        foreach (var exchange in history)
         {
-            routing = new ModelRoleRoutingRequest(
-                routing.Role,
-                ModelDataClassification.Higher(routing.DataClassification, scope.MaximumDataClassification),
-                routing.Policy);
+            classification = ModelDataClassification.Higher(classification, exchange.Classification);
+            if (exchange.OperationId == invocation.OperationId)
+            {
+                throw new ProviderExecutionException(invocation.OperationId, exchange.ProviderId,
+                    ProviderExecutionOutcome.Rejected, "DuplicateOperation", "This conversation operation has already completed.");
+            }
         }
 
-        var selection = await _router.SelectAsync(routing, cancellationToken);
+        var selection = await _router.SelectAsync(
+            new ModelRoleRoutingRequest(routing.Role, classification, routing.Policy), cancellationToken);
         if (selection.EligibleRoutes.Count == 0)
         {
             throw new ModelRouteUnavailableException(selection);
@@ -136,17 +148,20 @@ public sealed class RoleRoutedModelExecutor
                 invocation.Input,
                 invocation.ContextRequest,
                 attemptOperationId);
+            var turns = RecentTurns(history, route.HistoryBudgetCharacters);
+            ProviderExecutionResponse response;
             try
             {
-                var response = await _executionService.ExecuteAsync(
+                response = await _executionService.ExecuteWithHistoryAsync(
                     route.ProviderId,
                     route.ModelId,
                     agentId,
                     agentRole,
                     instructions,
                     attempt,
+                    turns,
+                    turns.Count < history.Length,
                     cancellationToken);
-                return new RoleRoutedExecutionResult(selection, route, attemptOperationId, response);
             }
             catch (Exception exception)
             {
@@ -176,8 +191,46 @@ public sealed class RoleRoutedModelExecutor
                 {
                     throw;
                 }
+
+                continue;
             }
+
+            // The model ran. A failed history commit must never be classified as an undelivered attempt.
+            try
+            {
+                await _historyStore.AppendAsync(
+                    invocation.TenantId, invocation.ConversationId, invocation.ExecutionId, history.Length,
+                    new ConversationExchange(invocation.OperationId, route.ProviderId, route.ModelId,
+                        classification, invocation.Input, requestedAt, response.Output!, DateTimeOffset.UtcNow));
+            }
+            catch (Exception exception)
+            {
+                throw new ProviderExecutionException(attemptOperationId, route.ProviderId,
+                    ProviderExecutionOutcome.Uncertain, "HistoryCommitUnconfirmed",
+                    "The model completed but conversation persistence could not be confirmed.", exception);
+            }
+
+            return new RoleRoutedExecutionResult(selection, route, attemptOperationId, response);
         }
+    }
+
+    private static List<ProviderHistoryTurn> RecentTurns(ConversationHistoryTurn[] history, int remaining)
+    {
+        var turns = new List<ProviderHistoryTurn>();
+        for (var index = history.Length - 1; index >= 0 && remaining > 0; index--)
+        {
+            var turn = history[index];
+            if (turn.Text.Length > remaining)
+            {
+                break;
+            }
+
+            remaining -= turn.Text.Length;
+            turns.Add(new(turn.Role == ConversationTurnRole.User ? ProviderTurnRole.User : ProviderTurnRole.Assistant, turn.Text));
+        }
+
+        turns.Reverse();
+        return turns;
     }
 
     /// <summary>A deterministic, distinct operation identifier for fallback attempt <paramref name="attempt"/>.</summary>

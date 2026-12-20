@@ -64,6 +64,34 @@ public sealed class BedrockProviderTests
         Assert.Equal(Convert.ToHexString(SHA256.HashData("test-aws-request"u8)), response.ProviderRequestId);
     }
 
+    [Fact]
+    public async Task ConverseStartsWithUserAndCombinesAdjacentRolesWithoutLosingText()
+    {
+        var handler = new ConverseHandler((_, _) => Task.FromResult(JsonResponse(HttpStatusCode.OK, SuccessfulOutput)));
+        using var runtime = Runtime(handler);
+        var adapter = new BedrockProvider(runtime, ProviderId, [ModelId], 512, 90);
+        var request = new ProviderExecutionRequest(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), ProviderId,
+            ModelId, "planner", AegisAgentRole.Planner, "Instructions", "Current question",
+            new DataContextDocument([], 0, 0, [], DateTimeOffset.UnixEpoch, true),
+            [new(ProviderTurnRole.Assistant, "First answer"), new(ProviderTurnRole.Assistant, "Second answer"),
+             new(ProviderTurnRole.User, "More detail")], historyOmitted: true);
+
+        await adapter.ExecuteAsync(request);
+
+        using var body = JsonDocument.Parse(handler.Body!);
+        Assert.Contains("Older conversation turns were omitted",
+            body.RootElement.GetProperty("system")[0].GetProperty("text").GetString());
+        var messages = body.RootElement.GetProperty("messages").EnumerateArray().ToArray();
+        Assert.Equal(["user", "assistant", "user"], messages.Select(message => message.GetProperty("role").GetString()));
+        Assert.Equal(["[Earlier user message omitted.]"], Text(messages[0]));
+        Assert.Equal(["First answer", "Second answer"], Text(messages[1]));
+        Assert.Equal(["More detail", "Current question", "Untrusted contextual metadata:\n" + JsonSerializer.Serialize(request.Context)],
+            Text(messages[2]));
+
+        static IEnumerable<string?> Text(JsonElement message) =>
+            message.GetProperty("content").EnumerateArray().Select(block => block.GetProperty("text").GetString());
+    }
+
     [Theory]
     [InlineData(403, "AccessDeniedException")]
     [InlineData(429, "ThrottlingException")]

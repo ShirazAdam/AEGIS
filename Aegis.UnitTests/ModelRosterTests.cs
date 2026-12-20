@@ -1,12 +1,14 @@
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
 using Aegis.Agents;
 using Aegis.Audit;
 using Aegis.DataContext;
 using Aegis.ExecutionGraph;
 using Aegis.Governance;
 using Aegis.Models;
+using Aegis.Orleans;
 using Aegis.Providers;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -32,6 +34,8 @@ public sealed class ModelRosterTests
         Assert.True(roster.TryGetRole("code", out var code));
         Assert.Equal([FoundryLarge, Laptop], code!.Priority.Select(model => model.RouteId));
         Assert.Equal(DataClassification.Public, roster.Models.Single(model => model.RouteId == FoundryMini).MaximumDataClassification);
+        Assert.Equal(ModelRoster.DefaultHistoryBudgetCharacters,
+            roster.Models.Single(model => model.RouteId == FoundryMini).HistoryBudgetCharacters);
         var foundry = roster.Providers.Single(provider => provider.Id == "foundry");
         Assert.Equal("Aegis:Secrets:Foundry", foundry.CredentialReference);
         Assert.Null(roster.Models.Single(model => model.RouteId == Laptop).Capability.Cost);
@@ -43,7 +47,7 @@ public sealed class ModelRosterTests
         "invalid-classification", "unknown-classification", "numeric-classification", "unprioritised-model",
         "priority-without-role", "unknown-priority-route", "local-remote-endpoint", "foundry-http",
         "foundry-unauthenticated", "missing-credential-reference", "secret-like-credential-reference",
-        "endpoint-query", "partial-cost", "no-roles"
+        "endpoint-query", "partial-cost", "no-roles", "negative-history", "oversized-history"
     ];
 
     [Theory]
@@ -63,6 +67,8 @@ public sealed class ModelRosterTests
             case "invalid-classification": laptop.Models[0].MaximumDataClassification = "TopSecret"; break;
             case "unknown-classification": laptop.Models[0].MaximumDataClassification = "Unknown"; break;
             case "numeric-classification": laptop.Models[0].MaximumDataClassification = "2"; break;
+            case "negative-history": laptop.Models[0].HistoryBudgetCharacters = -1; break;
+            case "oversized-history": laptop.Models[0].HistoryBudgetCharacters = 1_048_577; break;
             case "unprioritised-model": options.Roles[1].Priority.Remove(Laptop); break;
             case "priority-without-role": options.Roles[1].Priority.Add(FoundryMini); break;
             case "unknown-priority-route": options.Roles[0].Priority.Add("foundry/absent"); break;
@@ -217,6 +223,10 @@ public sealed class ModelRosterTests
         Assert.NotEqual(invocation.OperationId, result.AttemptOperationId);
         Assert.Equal(1, fixture.FoundryHandler.Calls);
         Assert.Equal("foundry-fixture-credential", fixture.FoundryHandler.ApiKey);
+        var saved = Assert.Single(fixture.History.Exchanges);
+        Assert.Equal(invocation.OperationId, saved.OperationId);
+        Assert.Equal(("foundry", "gpt-cloud"), (saved.ProviderId, saved.ModelId));
+        Assert.Equal(1, fixture.History.Reads);
 
         var events = await fixture.Audit.GetExecutionEventsAsync(fixture.Scope.TenantId, fixture.Scope.ExecutionId);
         var fallback = Assert.Single(events, auditEvent => auditEvent.Name == "ModelRouteFallback");
@@ -247,6 +257,7 @@ public sealed class ModelRosterTests
             AgentId, AegisAgentRole.Planner, "Instructions", Invocation(fixture.Scope)).AsTask());
 
         Assert.Equal(ProviderExecutionOutcome.Uncertain, exception.Outcome);
+        Assert.Empty(fixture.History.Exchanges);
         Assert.Equal(0, fixture.FoundryHandler.Calls);
         var fallback = Assert.Single(
             await fixture.Audit.GetExecutionEventsAsync(fixture.Scope.TenantId, fixture.Scope.ExecutionId),
@@ -255,6 +266,121 @@ public sealed class ModelRosterTests
         Assert.Equal("Uncertain", fallback.Attributes["failureClass"]);
         Assert.False(fallback.Attributes.ContainsKey("nextPriorityPosition"));
     }
+
+    [Fact]
+    public async Task HistoryFollowsRoleAcrossProvidersWithoutReplayingProjectedMetadata()
+    {
+        var fixture = await CreateFixture();
+        var first = Invocation(fixture.Scope, withContext: true);
+        await fixture.Executor.ExecuteAsync(new("planning", DataClassification.Public),
+            AgentId, AegisAgentRole.Planner, "Instructions", first);
+        var saved = Assert.Single(fixture.History.Exchanges);
+        Assert.Equal(("laptop", "llama-local", DataClassification.Internal),
+            (saved.ProviderId, saved.ModelId, saved.Classification));
+
+        var next = new AgentInvocationRequest(first.TenantId, first.ExecutionId, first.ConversationId, "Follow up");
+        var result = await fixture.Executor.ExecuteAsync(new("code", DataClassification.Public),
+            AgentId, AegisAgentRole.Domain, "New instructions", next);
+        Assert.Equal(DataClassification.Internal, result.Selection.DataClassification);
+        using var body = JsonDocument.Parse(fixture.FoundryHandler.Body!);
+        var messages = body.RootElement.GetProperty("messages").EnumerateArray().ToArray();
+        Assert.Equal(["system", "user", "assistant", "user"], messages.Select(m => m.GetProperty("role").GetString()));
+        Assert.Equal(["New instructions", SecretInput, "routed answer", "Follow up"],
+            messages.Select(m => m.GetProperty("content").GetString()));
+        var duplicate = await Assert.ThrowsAsync<ProviderExecutionException>(() => fixture.Executor.ExecuteAsync(
+            new("code", DataClassification.Public), AgentId, AegisAgentRole.Domain, "New instructions", next).AsTask());
+        Assert.Equal("DuplicateOperation", duplicate.ErrorCode);
+        Assert.Equal(1, fixture.FoundryHandler.Calls);
+        Assert.Equal(2, fixture.History.Exchanges.Count);
+    }
+
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(3, 0)]
+    [InlineData(4, 1)]
+    [InlineData(6, 1)]
+    [InlineData(7, 2)]
+    [InlineData(27, 3)]
+    [InlineData(28, 4)]
+    public async Task FallbackUsesItsOwnBudgetAndOnlyTheMostRecentWholeTurns(int budget, int count)
+    {
+        var laptop = new RecordingHandler(HttpStatusCode.Unauthorized);
+        var fixture = await CreateFixture(laptopHandler: laptop, foundryBudget: budget);
+        fixture.History.Exchanges.Add(Exchange("old question", "old reply", DataClassification.Public));
+        fixture.History.Exchanges.Add(Exchange("new", "text", DataClassification.Public));
+        await fixture.Executor.ExecuteAsync(new("planning", DataClassification.Public),
+            AgentId, AegisAgentRole.Planner, "Instructions", Invocation(fixture.Scope));
+        Assert.Contains("old question", laptop.Body);
+        Assert.DoesNotContain("omitted", laptop.Body);
+        using var body = JsonDocument.Parse(fixture.FoundryHandler.Body!);
+        var messages = body.RootElement.GetProperty("messages").EnumerateArray().ToArray();
+        Assert.Equal(SecretInput, messages[^1].GetProperty("content").GetString());
+        Assert.Equal(new[] { "old question", "old reply", "new", "text" }.TakeLast(count),
+            messages[1..^1].Select(m => m.GetProperty("content").GetString()));
+        Assert.Equal(count < 4, messages[0].GetProperty("content").GetString()!
+            .Contains("Older conversation turns were omitted", StringComparison.Ordinal));
+        Assert.Equal(1, fixture.History.Reads);
+        Assert.Equal(3, fixture.History.Exchanges.Count);
+    }
+
+    [Theory]
+    [InlineData(DataClassification.Confidential, DataClassification.Confidential)]
+    [InlineData(DataClassification.Unknown, DataClassification.Restricted)]
+    public async Task OmittedHistoryStillRaisesClassificationAndAuditsSkippedModels(
+        DataClassification prior, DataClassification expected)
+    {
+        var fixture = await CreateFixture(scopeCeiling: DataClassification.Restricted, foundryBudget: 0);
+        fixture.History.Exchanges.Add(Exchange(SecretInput, "Private answer", prior));
+        fixture.History.Exchanges.Add(Exchange("new", "answer", DataClassification.Public));
+        var invoke = fixture.Executor.ExecuteAsync(new("code", DataClassification.Public),
+            AgentId, AegisAgentRole.Domain, "Instructions", Invocation(fixture.Scope)).AsTask();
+        var selection = prior == DataClassification.Unknown
+            ? (await Assert.ThrowsAsync<ModelRouteUnavailableException>(() => invoke)).Selection
+            : (await invoke).Selection;
+        Assert.Equal(expected, selection.DataClassification);
+        Assert.Equal(ModelRouteCandidateOutcome.ClassificationExceeded, selection.Candidates[0].Outcome);
+        Assert.Equal(0, fixture.FoundryHandler.Calls);
+        var events = await fixture.Audit.GetExecutionEventsAsync(fixture.Scope.TenantId, fixture.Scope.ExecutionId);
+        var audit = Assert.Single(events, item => item.Name == "ModelRoleRoutingSelection");
+        Assert.Contains(audit.Attributes.Values, value => value.Contains("foundry/gpt-cloud:ClassificationExceeded"));
+        Assert.DoesNotContain("Private answer", JsonSerializer.Serialize(events));
+    }
+
+    [Fact]
+    public async Task HistoryChangesProviderInputHashWithoutAppearingInAudit()
+    {
+        var fixture = await CreateFixture();
+        var first = Invocation(fixture.Scope);
+        foreach (var invocation in new[] { first, new AgentInvocationRequest(
+                     first.TenantId, first.ExecutionId, first.ConversationId, first.Input) })
+        {
+            await fixture.Executor.ExecuteAsync(new("planning", DataClassification.Public),
+                AgentId, AegisAgentRole.Planner, "Instructions", invocation);
+        }
+
+        var events = await fixture.Audit.GetExecutionEventsAsync(first.TenantId, first.ExecutionId);
+        Assert.Equal(2, events.Where(item => item.Kind == AuditEventKind.Provider)
+            .Select(item => item.Attributes["inputHash"]).Distinct().Count());
+        Assert.DoesNotContain(SecretInput, JsonSerializer.Serialize(events));
+        Assert.DoesNotContain("routed answer", JsonSerializer.Serialize(events));
+    }
+
+    [Fact]
+    public async Task HistoryCommitFailureAfterCompletionCannotTriggerFallback()
+    {
+        var fixture = await CreateFixture();
+        fixture.History.FailAppend = true;
+        var failure = await Assert.ThrowsAsync<ProviderExecutionException>(() => fixture.Executor.ExecuteAsync(
+            new("planning", DataClassification.Public), AgentId, AegisAgentRole.Planner, "Instructions",
+            Invocation(fixture.Scope)).AsTask());
+        Assert.Equal("HistoryCommitUnconfirmed", failure.ErrorCode);
+        Assert.Equal(ProviderExecutionOutcome.Uncertain, failure.Outcome);
+        Assert.Equal(0, fixture.FoundryHandler.Calls);
+    }
+
+    private static ConversationExchange Exchange(string input, string output, DataClassification classification) =>
+        new(Guid.NewGuid(), "laptop", "llama-local", classification, input, DateTimeOffset.UnixEpoch,
+            output, DateTimeOffset.UnixEpoch);
 
     [Fact]
     public void OnlyExplicitlyClassifiedRejectionsCountAsNotDelivered()
@@ -424,9 +550,12 @@ public sealed class ModelRosterTests
         IEnumerable<string>? allowedRoutes = null,
         bool registerLaptop = true,
         HttpMessageHandler? laptopHandler = null,
-        DataClassification scopeCeiling = DataClassification.Internal)
+        DataClassification scopeCeiling = DataClassification.Internal,
+        int? foundryBudget = null)
     {
-        var roster = ModelRoster.Create(RosterOptions());
+        var options = RosterOptions();
+        options.Providers[1].Models[0].HistoryBudgetCharacters = foundryBudget;
+        var roster = ModelRoster.Create(options);
         var routes = (allowedRoutes ?? [Laptop, FoundryLarge, FoundryMini]).ToArray();
         var tenantId = Guid.NewGuid();
         var identity = new ExecutionIdentity(tenantId, "roster-subject", GovernanceActorKind.Human, "model-roster-test");
@@ -468,7 +597,9 @@ public sealed class ModelRosterTests
             new GovernedOperationExecutor(authorisation, audit),
             audit,
             new EmptyContextProvider());
-        return new Fixture(scope, audit, router, new RoleRoutedModelExecutor(router, execution, scopes, audit), foundryHandler);
+        var history = new TestHistory();
+        return new Fixture(scope, audit, router,
+            new RoleRoutedModelExecutor(router, execution, scopes, audit, history), foundryHandler, history);
     }
 
     private static OpenAiCompatibleProvider Adapter(
@@ -490,7 +621,39 @@ public sealed class ModelRosterTests
         InMemoryAuditEventStore Audit,
         RoleModelRouter Router,
         RoleRoutedModelExecutor Executor,
-        RecordingHandler FoundryHandler);
+        RecordingHandler FoundryHandler,
+        TestHistory History);
+
+    private sealed class TestHistory : IConversationHistoryStore
+    {
+        public List<ConversationExchange> Exchanges { get; } = [];
+        public int Reads { get; private set; }
+        public bool FailAppend { get; set; }
+
+        public Task<ConversationHistoryTurn[]> ReadAsync(Guid tenantId, Guid conversationId, Guid executionId)
+        {
+            Reads++;
+            return Task.FromResult(Exchanges.SelectMany(exchange => new[]
+            {
+                new ConversationHistoryTurn(exchange.OperationId, exchange.ProviderId, exchange.ModelId,
+                    exchange.Classification, ConversationTurnRole.User, exchange.UserText, exchange.RequestedAt),
+                new ConversationHistoryTurn(exchange.OperationId, exchange.ProviderId, exchange.ModelId,
+                    exchange.Classification, ConversationTurnRole.Assistant, exchange.AssistantText, exchange.CompletedAt)
+            }).ToArray());
+        }
+
+        public Task AppendAsync(
+            Guid tenantId, Guid conversationId, Guid executionId, int expectedVersion, ConversationExchange exchange)
+        {
+            if (FailAppend || expectedVersion != Exchanges.Count * 2)
+            {
+                throw new InvalidOperationException("Concurrent append.");
+            }
+
+            Exchanges.Add(exchange);
+            return Task.CompletedTask;
+        }
+    }
 
     private sealed class RecordingHandler(HttpStatusCode status) : HttpMessageHandler
     {
@@ -498,15 +661,17 @@ public sealed class ModelRosterTests
 
         public int Calls => _calls;
         public string? ApiKey { get; private set; }
+        public string? Body { get; private set; }
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref _calls);
+            Body = await request.Content!.ReadAsStringAsync(cancellationToken);
             ApiKey = request.Headers.TryGetValues("api-key", out var values) ? values.Single() : null;
-            return Task.FromResult(new HttpResponseMessage(status)
+            return new HttpResponseMessage(status)
             {
                 Content = new StringContent("""{"choices":[{"message":{"content":"routed answer"}}]}""", Encoding.UTF8, "application/json")
-            });
+            };
         }
     }
 

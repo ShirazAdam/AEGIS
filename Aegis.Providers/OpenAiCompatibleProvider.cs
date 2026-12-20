@@ -137,11 +137,13 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
             JsonSerializer.Serialize(new
             {
                 model = request.ModelId,
-                messages = new[]
+                messages = request.History.Select(turn => new
                 {
-                    new { role = "system", content = request.Instructions },
-                    new { role = "user", content = userContent }
-                }
+                    role = turn.Role == ProviderTurnRole.User ? "user" : "assistant",
+                    content = turn.Text
+                })
+                .Prepend(new { role = "system", content = request.SystemText })
+                .Append(new { role = "user", content = userContent })
             }),
             Encoding.UTF8,
             "application/json");
