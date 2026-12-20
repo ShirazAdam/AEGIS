@@ -25,18 +25,7 @@ public sealed class GraphOutboxBackgroundService : BackgroundService
         ArgumentNullException.ThrowIfNull(configuration);
         _logger = logger ?? throw new ArgumentNullException(nameof(logger));
         _publisher = new GraphOutboxPublisher(store, sink);
-        _tenantIds = configuration
-            .GetSection("Aegis:GraphOutbox:TenantIds")
-            .Get<string[]>()?
-            .Select(ParseTenantId)
-            .Distinct()
-            .ToArray()
-            ?? [];
-        if (_tenantIds.Length == 0 || _tenantIds.Length > 128)
-        {
-            throw new InvalidOperationException(
-                "Configure between 1 and 128 tenant IDs to enable graph outbox delivery.");
-        }
+        _tenantIds = ReadTenantAllowlist(configuration);
 
         _workerId = configuration["Aegis:GraphOutbox:WorkerId"] ?? $"graph-outbox-{Guid.NewGuid():N}";
         if (string.IsNullOrWhiteSpace(_workerId) || _workerId.Length > 128 || _workerId.Any(char.IsControl))
@@ -74,9 +63,7 @@ public sealed class GraphOutboxBackgroundService : BackgroundService
             catch (Exception exception)
             {
                 _logger.LogError(
-                    exception,
-                    "Graph outbox publication failed. TenantId={TenantId} ErrorType={ErrorType}",
-                    tenantId,
+                    "Graph outbox publication failed. ErrorType={ErrorType}",
                     exception.GetType().Name);
             }
         }
@@ -93,6 +80,14 @@ public sealed class GraphOutboxBackgroundService : BackgroundService
                 await Task.Delay(_pollInterval, stoppingToken);
             }
         }
+    }
+
+    internal static Guid[] ReadTenantAllowlist(IConfiguration configuration)
+    {
+        var tenants = configuration.GetSection("Aegis:GraphOutbox:TenantIds").Get<string[]>()?
+            .Select(ParseTenantId).Distinct().ToArray() ?? [];
+        return tenants.Length is >= 1 and <= 128 ? tenants :
+            throw new InvalidOperationException("Configure between 1 and 128 tenant IDs for graph outbox operations.");
     }
 
     private static Guid ParseTenantId(string? value)

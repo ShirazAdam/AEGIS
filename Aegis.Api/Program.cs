@@ -117,7 +117,11 @@ if (!string.IsNullOrWhiteSpace(connectionString))
     builder.Services.AddSingleton<IProviderExecutionLedger>(_ => new SqlServerProviderExecutionLedger(connectionString));
     builder.Services.AddSingleton(_ => new SqlServerProviderOperations(connectionString));
     builder.Services.AddSingleton<OperatorAuthorisation>();
-    builder.Services.AddSingleton<IGraphOutboxStore>(_ => new SqlServerGraphOutboxStore(connectionString));
+    builder.Services.AddSingleton<IGraphOutboxStore>(_ => new SqlServerGraphOutboxStore(connectionString,
+        builder.Configuration.GetValue("Aegis:GraphOutbox:MaximumAttempts", 5),
+        builder.Configuration.GetValue("Aegis:GraphOutbox:RetryCapSeconds", 3600),
+        builder.Configuration.GetValue("Aegis:GraphOutbox:RetryDelaySeconds", 30)));
+    builder.Services.AddSingleton(_ => new SqlServerGraphOutboxOperations(connectionString));
     builder.Services.AddSingleton<GoalSubmissionService>();
     builder.Services.AddSingleton<GoalResponseService>();
 }
@@ -269,6 +273,14 @@ if (!string.IsNullOrWhiteSpace(connectionString) &&
     app.Configuration.GetValue<bool>("Aegis:ProviderOperations:Enabled"))
 {
     app.MapProviderOperations();
+}
+if (app.Configuration.GetValue<bool>("Aegis:GraphOutbox:OperatorEnabled"))
+{
+    if (string.IsNullOrWhiteSpace(connectionString))
+    {
+        throw new InvalidOperationException("Set ConnectionStrings:ExecutionGraph before enabling graph outbox operators.");
+    }
+    app.MapGraphOutboxOperators();
 }
 if (goalSubmissionEnabled)
 {

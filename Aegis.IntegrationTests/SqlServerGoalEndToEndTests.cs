@@ -13,6 +13,7 @@ using Aegis.Agents;
 using Aegis.Api;
 using Aegis.Audit;
 using Aegis.DataContext;
+using Aegis.ExecutionGraph;
 using Aegis.Governance;
 using Aegis.Orchestration;
 using Aegis.Orleans;
@@ -60,6 +61,30 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
 
     public Task InitializeAsync() => new SqlServerExecutionGraphMigrator(_connectionString).MigrateAsync();
     public Task DisposeAsync() => Task.CompletedTask;
+
+    [GoalEndToEndSqlFact]
+    public async Task OutboxOperatorRoutesCanInspectRequeueAndPruneWithoutASink()
+    {
+        await new SqlServerExecutionGraph(_connectionString).AddNodeAsync(
+            ExecutionNode.Create(_tenant, ExecutionNodeType.Goal, "outbox operator"));
+        var store = new SqlServerGraphOutboxStore(_connectionString, maximumAttempts: 1);
+        var claim = Assert.IsType<GraphOutboxClaim>(await store.ClaimAsync(_tenant, "worker", TimeSpan.FromMinutes(1)));
+        Assert.True(await store.RetryAsync(_tenant, claim.Message.OutboxId, claim.LeaseToken, TimeSpan.Zero));
+        await using var host = CreateHost(new ModelTransport(), outboxOperators: true);
+        using var owner = CreateClient(host, _tenant, Subject);
+        using var outsideAllowlist = CreateClient(host, _otherTenant, Subject);
+        var dead = Assert.Single((await owner.GetFromJsonAsync<GraphOutboxDeadLetter[]>(
+            "/api/operator/outbox/dead-letters"))!);
+        Assert.Equal("SinkFailure", dead.Reason);
+        Assert.Equal(HttpStatusCode.Forbidden, (await outsideAllowlist.GetAsync("/api/operator/outbox/dead-letters")).StatusCode);
+        var path = $"/api/operator/outbox/{dead.OutboxId:D}/requeue";
+        var request = new GraphOutboxRequeueRequest(dead.Token);
+        Assert.Equal(HttpStatusCode.OK, (await owner.PostAsJsonAsync(path, request)).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await owner.PostAsJsonAsync(path, request)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await owner.PostAsJsonAsync("/api/operator/outbox/retention",
+            new GraphOutboxRetentionRequest(7, 1))).StatusCode);
+        Assert.Equal(dead.OutboxId, (await store.ClaimAsync(_tenant, "worker", TimeSpan.FromMinutes(1)))!.Message.OutboxId);
+    }
 
     [GoalEndToEndSqlFact]
     public async Task OfflineKeyLifecycleResumesMigratesLegacyAndRefusesRetirementUntilUsageIsZero()
@@ -567,7 +592,7 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
     private SqlServerGoalWorkStore Store => new(_connectionString);
 
     private GoalHost CreateHost(ModelTransport transport, bool rotate = false, IExecutionProvider? provider = null,
-        bool providerOperations = false, string? responseKeyId = null)
+        bool providerOperations = false, string? responseKeyId = null, bool outboxOperators = false)
     {
         var values = new Dictionary<string, string?>
         {
@@ -575,6 +600,9 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
             ["Aegis:GoalSubmission:Enabled"] = "true",
             ["Aegis:GoalWorker:Enabled"] = "false",
             ["Aegis:GraphOutbox:Enabled"] = "false",
+            ["Aegis:GraphOutbox:OperatorEnabled"] = outboxOperators.ToString(),
+            ["Aegis:GraphOutbox:RetentionEnabled"] = outboxOperators.ToString(),
+            ["Aegis:GraphOutbox:TenantIds:0"] = _tenant.ToString("D"),
             ["Aegis:ProviderOperations:Enabled"] = providerOperations.ToString(),
             ["Aegis:ProviderOperations:RetentionEnabled"] = providerOperations.ToString(),
             ["Aegis:Authentication:Authority"] = "",
@@ -608,7 +636,10 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
             (GovernanceActions.SelectModel, "Model", $"{Provider}/{Model}"),
             ("operations.admin", "ExecutionEntity", "provider.inspect"),
             ("operations.admin", "ExecutionEntity", "provider.resolve"),
-            ("operations.admin", "ExecutionEntity", "provider.retention")
+            ("operations.admin", "ExecutionEntity", "provider.retention"),
+            ("operations.admin", "ExecutionEntity", "outbox.inspect"),
+            ("operations.admin", "ExecutionEntity", "outbox.requeue"),
+            ("operations.admin", "ExecutionEntity", "outbox.retention")
         };
         var identities = new[] { (_tenant, Subject), (_tenant, OtherSubject), (_otherTenant, Subject) };
         for (var index = 0; index < identities.Length; index++)
@@ -624,6 +655,12 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
                 values[$"{prefix}:Permissions:{permission}:Action"] = action;
                 values[$"{prefix}:Permissions:{permission}:ResourceKind"] = kind;
                 values[$"{prefix}:Permissions:{permission}:ResourceId"] = id;
+            }
+            if (outboxOperators && index == 2)
+            {
+                values[$"{prefix}:Permissions:1:Action"] = "operations.admin";
+                values[$"{prefix}:Permissions:1:ResourceKind"] = "ExecutionEntity";
+                values[$"{prefix}:Permissions:1:ResourceId"] = "outbox.inspect";
             }
         }
 

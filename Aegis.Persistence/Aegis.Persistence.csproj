@@ -14,6 +14,7 @@
     <EmbeddedResource Include="Migrations\011_ProviderExecutions.sql" LogicalName="Aegis.Persistence.Migrations.011_ProviderExecutions.sql" />
     <EmbeddedResource Include="Migrations\012_ProviderOperationSeals.sql" LogicalName="Aegis.Persistence.Migrations.012_ProviderOperationSeals.sql" />
     <EmbeddedResource Include="Migrations\013_EncryptionKeyLifecycle.sql" LogicalName="Aegis.Persistence.Migrations.013_EncryptionKeyLifecycle.sql" />
+    <EmbeddedResource Include="Migrations\014_GraphOutboxPolicies.sql" LogicalName="Aegis.Persistence.Migrations.014_GraphOutboxPolicies.sql" />
   </ItemGroup>
 
   <ItemGroup>
