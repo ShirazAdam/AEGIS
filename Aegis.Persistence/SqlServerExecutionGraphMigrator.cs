@@ -20,7 +20,8 @@ public sealed class SqlServerExecutionGraphMigrator
         new("009_GoalResponses", "Aegis.Persistence.Migrations.009_GoalResponses.sql"),
         new("010_ExecutionGraphOutboxDelivery", "Aegis.Persistence.Migrations.010_ExecutionGraphOutboxDelivery.sql"),
         new("011_ProviderExecutions", "Aegis.Persistence.Migrations.011_ProviderExecutions.sql"),
-        new("012_ProviderOperationSeals", "Aegis.Persistence.Migrations.012_ProviderOperationSeals.sql")
+        new("012_ProviderOperationSeals", "Aegis.Persistence.Migrations.012_ProviderOperationSeals.sql"),
+        new("013_EncryptionKeyLifecycle", "Aegis.Persistence.Migrations.013_EncryptionKeyLifecycle.sql")
     ];
     private readonly string _connectionString;
 

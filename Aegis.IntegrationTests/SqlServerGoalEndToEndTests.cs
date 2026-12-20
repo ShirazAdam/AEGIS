@@ -12,6 +12,7 @@ using System.Text.RegularExpressions;
 using Aegis.Agents;
 using Aegis.Api;
 using Aegis.Audit;
+using Aegis.DataContext;
 using Aegis.Governance;
 using Aegis.Orchestration;
 using Aegis.Orleans;
@@ -31,6 +32,7 @@ using Microsoft.IdentityModel.Tokens;
 using Orleans;
 using Orleans.Configuration;
 using Orleans.Runtime;
+using Orleans.Storage;
 
 namespace Aegis.IntegrationTests;
 
@@ -51,13 +53,133 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
     private readonly Guid _otherTenant = Guid.NewGuid();
     private readonly string _serviceId = $"goal-e2e-{Guid.NewGuid():N}";
     private readonly string _scopeKey = NewKey();
-    private readonly string _oldKey = NewKey();
-    private readonly string _newKey = NewKey();
+    private static readonly string OldResponseKey = NewKey();
+    private static readonly string NewResponseKey = NewKey();
     private readonly SigningCredentials _credentials = new(
         new SymmetricSecurityKey(RandomNumberGenerator.GetBytes(32)), SecurityAlgorithms.HmacSha256);
 
     public Task InitializeAsync() => new SqlServerExecutionGraphMigrator(_connectionString).MigrateAsync();
     public Task DisposeAsync() => Task.CompletedTask;
+
+    [GoalEndToEndSqlFact]
+    public async Task OfflineKeyLifecycleResumesMigratesLegacyAndRefusesRetirementUntilUsageIsZero()
+    {
+        const string retired = "key-lifecycle-target";
+        const string snapshot = """{"private":"session"}""";
+        var old = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Aegis:AgentSessions:KeyId"] = retired,
+            ["Aegis:AgentSessions:Key"] = OldResponseKey,
+            ["Aegis:ConversationHistory:KeyId"] = retired,
+            ["Aegis:ConversationHistory:Key"] = OldResponseKey
+        }).Build();
+        var values = new Dictionary<string, string?>();
+        foreach (var section in new[] { "GoalResponses", "AgentSessions", "ConversationHistory" })
+        {
+            values[$"Aegis:{section}:KeyId"] = "new-key";
+            values[$"Aegis:{section}:Key"] = NewResponseKey;
+            values[$"Aegis:{section}:PreviousKeys:0:KeyId"] = retired;
+            values[$"Aegis:{section}:PreviousKeys:0:Key"] = OldResponseKey;
+        }
+        values["Aegis:GoalResponses:PreviousKeys:1:KeyId"] = "old-key";
+        values["Aegis:GoalResponses:PreviousKeys:1:Key"] = OldResponseKey;
+        var current = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+        var execution = Guid.NewGuid();
+        var sessionId = Guid.NewGuid();
+        var legacyId = Guid.NewGuid();
+        var historyId = Guid.NewGuid();
+        var observed = DateTimeOffset.UtcNow;
+        var turnId = Guid.NewGuid();
+        var operation = Guid.NewGuid();
+        var binding = new ConversationHistoryTurnBinding(_tenant, historyId, execution, turnId, 1,
+            ConversationHistoryRole.User, DataClassification.Public, Provider, Model, operation, operation, observed);
+        SqlServerKeyMaintenance maintenance;
+        Guid goalExecution;
+        await using (var host = CreateHost(new ModelTransport(), responseKeyId: retired))
+        using (var client = CreateClient(host, _tenant, Subject))
+        {
+            var grainStorage = host.Services.GetRequiredKeyedService<IGrainStorage>("AegisRuntime");
+            maintenance = new(_connectionString, current, host.Services.GetRequiredService<IGrainStorageSerializer>());
+            foreach (var conversation in new[] { sessionId, legacyId })
+            {
+                var stored = conversation == legacyId ? snapshot
+                    : new AgentSessionStateProtector(old).Protect(_tenant, conversation, execution, "agent", 1, snapshot);
+                var session = new ConversationState
+                {
+                    TenantId = _tenant, ConversationId = conversation, ExecutionId = execution, Version = 1,
+                    AgentSessions = new() { ["agent"] = new(_tenant, conversation, execution, "agent", 1, stored, observed) }
+                };
+                await grainStorage.WriteStateAsync("conversation", GrainId.Create("conversation",
+                    RuntimeGrainKey.Create(_tenant, conversation)), new GrainState<ConversationState>(session));
+            }
+            var history = new ConversationHistoryState
+            {
+                TenantId = _tenant, ConversationId = historyId, ExecutionId = execution, Version = 1,
+                HighestClassification = DataClassification.Public, LastSequence = 1,
+                Turns = [new(turnId, 1, binding.Role, binding.Classification, Provider, Model, operation, operation,
+                    observed, Answer.Length, new ConversationHistoryProtector(old).Protect(binding, Answer))]
+            };
+            await grainStorage.WriteStateAsync("conversationHistory", GrainId.Create("conversationhistory",
+                RuntimeGrainKey.Create(_tenant, historyId)), new GrainState<ConversationHistoryState>(history));
+
+            goalExecution = await SubmitAsync(client);
+            var worker = host.Services.GetRequiredService<GoalWorkDispatcher>();
+            await worker.StartAsync(CancellationToken.None);
+            try
+            {
+                await WaitForStatusAsync(goalExecution, GoalWorkStatus.Completed);
+                await AssertStoredResponseAsync(goalExecution, retired);
+            }
+            finally
+            {
+                await worker.StopAsync(CancellationToken.None);
+            }
+            await Assert.ThrowsAsync<InvalidOperationException>(() => maintenance.RunAsync("usage", "sessions", retired, 0, 1));
+        }
+
+        foreach (var store in new[] { "responses", "sessions", "history" })
+        {
+            var usage = await maintenance.RunAsync("usage", store, retired, 0, 1);
+            Assert.Equal(1, usage.References);
+            Assert.Equal(store == "sessions" ? 1 : 0, usage.Legacy);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => maintenance.RunAsync("retire", store, retired, 0, 1));
+            var cursor = 0L;
+            KeyMaintenanceResult batch;
+            do
+            {
+                batch = await maintenance.RunAsync("migrate", store, null, cursor, 1);
+                Assert.InRange(batch.Rows, 0, 1);
+                cursor = batch.After;
+            }
+            while (batch.More);
+            Assert.Equal(0, (await maintenance.RunAsync("migrate", store, null, 0, 1)).Rewritten);
+            var retiredUsage = await maintenance.RunAsync("retire", store, retired, 0, 1);
+            Assert.Equal(0, retiredUsage.References);
+            Assert.Equal(0, retiredUsage.Legacy);
+            await maintenance.RunAsync("retire", store, retired, 0, 1);
+        }
+        await AssertStoredResponseAsync(goalExecution, "new-key");
+        await using var readers = CreateHost(new ModelTransport(), rotate: true);
+        using var owner = CreateClient(readers, _tenant, Subject);
+        await AssertResponseAsync(owner, goalExecution);
+        var storage = readers.Services.GetRequiredKeyedService<IGrainStorage>("AegisRuntime");
+        var activeOnly = new ConfigurationBuilder().AddInMemoryCollection(values.Where(item =>
+            !item.Key.Contains("PreviousKeys", StringComparison.Ordinal))).Build();
+        foreach (var conversation in new[] { sessionId, legacyId })
+        {
+            var loaded = new GrainState<ConversationState>(new());
+            await storage.ReadStateAsync("conversation", GrainId.Create("conversation",
+                RuntimeGrainKey.Create(_tenant, conversation)), loaded);
+            Assert.NotNull(loaded.State);
+            Assert.Equal(snapshot, new AgentSessionStateProtector(activeOnly).Unprotect(loaded.State.AgentSessions["agent"]));
+        }
+        var loadedHistory = new GrainState<ConversationHistoryState>(new());
+        await storage.ReadStateAsync("conversationHistory", GrainId.Create("conversationhistory",
+            RuntimeGrainKey.Create(_tenant, historyId)), loadedHistory);
+        Assert.NotNull(loadedHistory.State);
+        Assert.Equal(Answer, new ConversationHistoryProtector(activeOnly)
+            .Unprotect(binding, Assert.Single(loadedHistory.State.Turns).ProtectedText));
+    }
 
     [GoalEndToEndSqlFact]
     public async Task ProviderOperatorRoutesRequireExactGrantsAndUseTheAuthenticatedTenant()
@@ -445,7 +567,7 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
     private SqlServerGoalWorkStore Store => new(_connectionString);
 
     private GoalHost CreateHost(ModelTransport transport, bool rotate = false, IExecutionProvider? provider = null,
-        bool providerOperations = false)
+        bool providerOperations = false, string? responseKeyId = null)
     {
         var values = new Dictionary<string, string?>
         {
@@ -461,8 +583,8 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
             ["Aegis:Authentication:SubjectClaim"] = "sub",
             ["Aegis:GoalWorker:ModelId"] = Model,
             ["Aegis:Internal:ScopeTicketSigningKey"] = _scopeKey,
-            ["Aegis:GoalResponses:KeyId"] = rotate ? "new-key" : "old-key",
-            ["Aegis:GoalResponses:Key"] = rotate ? _newKey : _oldKey,
+            ["Aegis:GoalResponses:KeyId"] = responseKeyId ?? (rotate ? "new-key" : "old-key"),
+            ["Aegis:GoalResponses:Key"] = rotate ? NewResponseKey : OldResponseKey,
             ["Aegis:ModelProvider:ProviderId"] = Provider,
             ["Aegis:ModelProvider:Endpoint"] = "https://model.example.test/chat",
             ["Aegis:ModelProvider:ApiKey"] = "fixture-only",
@@ -473,7 +595,7 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
         if (rotate)
         {
             values["Aegis:GoalResponses:PreviousKeys:0:KeyId"] = "old-key";
-            values["Aegis:GoalResponses:PreviousKeys:0:Key"] = _oldKey;
+            values["Aegis:GoalResponses:PreviousKeys:0:Key"] = OldResponseKey;
         }
 
         var permissions = new[]

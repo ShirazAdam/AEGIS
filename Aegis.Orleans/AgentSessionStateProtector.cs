@@ -83,7 +83,9 @@ public sealed class AgentSessionStateProtector : IAgentSessionStateProtector
         }
     }
 
-    public string Unprotect(RuntimeAgentSessionSnapshot snapshot)
+    public string Unprotect(RuntimeAgentSessionSnapshot snapshot) => Unprotect(snapshot, out _);
+
+    public string Unprotect(RuntimeAgentSessionSnapshot snapshot, out string? keyId)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
         var associatedData = AssociatedData(
@@ -94,6 +96,7 @@ public sealed class AgentSessionStateProtector : IAgentSessionStateProtector
             snapshot.Version);
         if (!snapshot.SerialisedState.StartsWith(StorageEnvelopePrefix, StringComparison.Ordinal))
         {
+            keyId = null;
             ValidateSerialisedState(snapshot.SerialisedState);
             return snapshot.SerialisedState;
         }
@@ -114,6 +117,7 @@ public sealed class AgentSessionStateProtector : IAgentSessionStateProtector
             throw new CryptographicException("The stored agent session envelope has an unsupported version.");
         }
 
+        keyId = envelope.KeyId;
         var plaintext = _keyRing.Unprotect(
             new AesGcmProtectedPayload(envelope.KeyId, envelope.Nonce, envelope.Ciphertext, envelope.Tag),
             associatedData,

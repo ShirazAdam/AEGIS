@@ -15,6 +15,7 @@ using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.IdentityModel.Tokens;
 using Orleans.Configuration;
 using Orleans.Hosting;
+using Orleans.Storage;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddAegisAgentFramework();
@@ -185,6 +186,7 @@ if (goalSubmissionEnabled)
 
 if (!string.IsNullOrWhiteSpace(connectionString))
 {
+    builder.Services.AddHostedService(services => new KeyRuntimeFence(connectionString, builder.Configuration));
     // Provider-neutral conversation history is enabled only with Orleans storage and its own encryption key.
     var conversationHistoryEnabled = builder.Configuration
         .GetSection(ConversationHistoryProtector.ConfigurationSectionPath)
@@ -227,6 +229,39 @@ if (!string.IsNullOrWhiteSpace(connectionString))
 
 var app = builder.Build();
 
+if (builder.Configuration["key-maintenance"] is { } maintenance)
+{
+    if (string.IsNullOrWhiteSpace(connectionString) ||
+        !builder.Configuration.GetValue<bool>("Aegis:KeyMaintenance:Enabled"))
+    {
+        Console.Error.WriteLine("Key maintenance requires explicit enablement and the SQL connection.");
+        Environment.ExitCode = 1;
+        return;
+    }
+
+    try
+    {
+        var options = app.Configuration.GetSection("Aegis:KeyMaintenance");
+        var result = await new SqlServerKeyMaintenance(connectionString, app.Configuration,
+                app.Services.GetRequiredService<IGrainStorageSerializer>())
+            .RunAsync(maintenance, options["Store"] ?? "", options["KeyId"],
+                options.GetValue<long>("After"), options.GetValue("BatchSize", 8));
+        Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(result));
+    }
+    catch (Exception exception)
+    {
+        // A serializer exception can contain stored content. Never print it or its inner exceptions.
+        Console.Error.WriteLine($"Key maintenance refused or failed ({exception.GetType().Name}). " +
+            "Check the offline lock, key usage, configuration, SQL permissions and stored state.");
+        Environment.ExitCode = 1;
+    }
+    finally
+    {
+        await app.DisposeAsync();
+    }
+    return;
+}
+
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapGet("/", () => "Hello World!");
@@ -241,7 +276,7 @@ if (goalSubmissionEnabled)
     _ = app.Services.GetRequiredService<ExecutionScopeTicketService>();
     app.MapGoalSubmission();
 }
-app.Run();
+await app.RunAsync();
 
 public partial class Program
 {

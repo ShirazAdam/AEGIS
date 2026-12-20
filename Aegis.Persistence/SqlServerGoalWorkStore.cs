@@ -997,7 +997,7 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
             "RelationshipAdded", relationship, cancellationToken);
     }
 
-    internal static async Task AppendAuditEventAsync(
+    public static async Task AppendAuditEventAsync(
         SqlConnection connection,
         SqlTransaction transaction,
         AuditEvent auditEvent,

@@ -173,7 +173,10 @@ public sealed class ConversationHistoryProtector : IConversationHistoryProtector
         }
     }
 
-    public string Unprotect(ConversationHistoryTurnBinding binding, string protectedText)
+    public string Unprotect(ConversationHistoryTurnBinding binding, string protectedText) =>
+        Unprotect(binding, protectedText, out _);
+
+    public string Unprotect(ConversationHistoryTurnBinding binding, string protectedText, out string keyId)
     {
         if (protectedText is null || !protectedText.StartsWith(StorageEnvelopePrefix, StringComparison.Ordinal))
         {
@@ -196,6 +199,7 @@ public sealed class ConversationHistoryProtector : IConversationHistoryProtector
             throw new CryptographicException("The stored conversation turn envelope has an unsupported version.");
         }
 
+        keyId = envelope.KeyId;
         var plaintext = _keyRing.Unprotect(
             new AesGcmProtectedPayload(envelope.KeyId, envelope.Nonce, envelope.Ciphertext, envelope.Tag),
             AssociatedData(binding),
