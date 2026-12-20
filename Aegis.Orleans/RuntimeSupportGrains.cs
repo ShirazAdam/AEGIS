@@ -40,7 +40,8 @@ public sealed class ConversationState
 public sealed class ConversationGrain(
     [PersistentState("conversation", "AegisRuntime")] IPersistentState<ConversationState> state,
     IRuntimeOperationAuthorizer authorizer,
-    IAuditEventStore auditStore) : Grain, IConversationGrain
+    IAuditEventStore auditStore,
+    IAgentSessionStateProtector sessionStateProtector) : Grain, IConversationGrain
 {
     public async Task<ConversationSnapshot> AppendTurnReferenceAsync(
         Guid tenantId,
@@ -71,6 +72,11 @@ public sealed class ConversationGrain(
                     throw new InvalidOperationException("Persisted conversation state does not match its grain key.");
                 }
 
+                var protectedSessions = ProtectAgentSessionsForStorage(
+                    current.AgentSessions,
+                    tenantId,
+                    conversationId,
+                    executionId);
                 var actorId = await authorizer.GetRequiredActorIdAsync(tenantId, executionId, cancellationToken);
                 var safeTurn = turn with { RecordedAt = turn.RecordedAt.ToUniversalTime() };
                 var existing = await FindTurnEventAsync(tenantId, executionId, conversationId, safeTurn.EventId, cancellationToken);
@@ -106,6 +112,7 @@ public sealed class ConversationGrain(
                 current.TenantId = tenantId;
                 current.ConversationId = conversationId;
                 current.ExecutionId = executionId;
+                current.AgentSessions = protectedSessions;
                 current.TurnCount = await CountTurnEventsAsync(tenantId, executionId, conversationId, cancellationToken);
                 current.Version = current.TurnCount;
                 await state.WriteStateAsync();
@@ -172,7 +179,10 @@ public sealed class ConversationGrain(
                     throw new InvalidOperationException("Persisted agent session state does not match its tenant-scoped key.");
                 }
 
-                return ValueTask.FromResult<RuntimeAgentSessionSnapshot?>(session);
+                var serialisedState = sessionStateProtector.Unprotect(session);
+                ValidateAgentSession(serialisedState, session.Version - 1, session.OccurredAt);
+                return ValueTask.FromResult<RuntimeAgentSessionSnapshot?>(
+                    session with { SerialisedState = serialisedState });
             });
     }
 
@@ -205,10 +215,15 @@ public sealed class ConversationGrain(
                     ? existing.Version
                     : 0;
                 var nextVersion = checked(expectedVersion + 1);
-                if (existing is not null &&
-                    existing.Version == nextVersion &&
-                    StringComparer.Ordinal.Equals(existing.SerialisedState, serialisedState))
+                if (existing is not null && existing.Version == nextVersion)
                 {
+                    ValidateStoredAgentSession(existing, tenantId, conversationId, executionId, agentId);
+                    var existingSerialisedState = sessionStateProtector.Unprotect(existing);
+                    if (!StringComparer.Ordinal.Equals(existingSerialisedState, serialisedState))
+                    {
+                        throw new InvalidOperationException("An agent session version cannot be reused with different state.");
+                    }
+
                     var retryOperationId = StableRuntimeId.AgentSessionOperation(conversationId, agentId, nextVersion);
                     var retrySessionHash = Convert.ToHexString(
                         System.Security.Cryptography.SHA256.HashData(
@@ -241,7 +256,7 @@ public sealed class ConversationGrain(
                         AuditEventPhase.Completed,
                         existing.OccurredAt,
                         CancellationToken.None);
-                    return existing;
+                    return existing with { SerialisedState = existingSerialisedState };
                 }
 
                 if (currentVersion != expectedVersion)
@@ -258,6 +273,34 @@ public sealed class ConversationGrain(
                     nextVersion,
                     serialisedState,
                     safeTime);
+                var storedSnapshot = snapshot with
+                {
+                    SerialisedState = sessionStateProtector.Protect(
+                        tenantId,
+                        conversationId,
+                        executionId,
+                        agentId,
+                        nextVersion,
+                        serialisedState)
+                };
+                var preservedSessions = sessions
+                    .Where(pair => !StringComparer.Ordinal.Equals(pair.Key, agentId))
+                    .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+                var protectedSessions = ProtectAgentSessionsForStorage(
+                    preservedSessions,
+                    tenantId,
+                    conversationId,
+                    executionId);
+                protectedSessions[agentId] = storedSnapshot;
+                var updated = new ConversationState
+                {
+                    TenantId = tenantId,
+                    ConversationId = conversationId,
+                    ExecutionId = executionId,
+                    Version = current.Version,
+                    TurnCount = current.TurnCount,
+                    AgentSessions = protectedSessions
+                };
                 var operationId = StableRuntimeId.AgentSessionOperation(conversationId, agentId, nextVersion);
                 var sessionHash = Convert.ToHexString(
                     System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(serialisedState)));
@@ -276,18 +319,6 @@ public sealed class ConversationGrain(
                     safeTime,
                     cancellationToken);
 
-                var updated = new ConversationState
-                {
-                    TenantId = tenantId,
-                    ConversationId = conversationId,
-                    ExecutionId = executionId,
-                    Version = current.Version,
-                    TurnCount = current.TurnCount,
-                    AgentSessions = new Dictionary<string, RuntimeAgentSessionSnapshot>(
-                        sessions,
-                        StringComparer.Ordinal)
-                };
-                updated.AgentSessions[agentId] = snapshot;
                 state.State = updated;
                 try
                 {
@@ -408,6 +439,52 @@ public sealed class ConversationGrain(
         if (document.RootElement.ValueKind != System.Text.Json.JsonValueKind.Object)
         {
             throw new ArgumentException("Serialised agent session state must be a JSON object.", nameof(serialisedState));
+        }
+    }
+
+    private Dictionary<string, RuntimeAgentSessionSnapshot> ProtectAgentSessionsForStorage(
+        Dictionary<string, RuntimeAgentSessionSnapshot>? sessions,
+        Guid tenantId,
+        Guid conversationId,
+        Guid executionId)
+    {
+        var protectedSessions = new Dictionary<string, RuntimeAgentSessionSnapshot>(StringComparer.Ordinal);
+        if (sessions is null)
+        {
+            return protectedSessions;
+        }
+
+        foreach (var (agentId, session) in sessions)
+        {
+            if (session is null)
+            {
+                throw new InvalidOperationException("Persisted agent session state is missing.");
+            }
+
+            ValidateStoredAgentSession(session, tenantId, conversationId, executionId, agentId);
+            protectedSessions.Add(
+                agentId,
+                session with { SerialisedState = sessionStateProtector.ProtectIfLegacy(session) });
+        }
+
+        return protectedSessions;
+    }
+
+    private static void ValidateStoredAgentSession(
+        RuntimeAgentSessionSnapshot session,
+        Guid tenantId,
+        Guid conversationId,
+        Guid executionId,
+        string agentId)
+    {
+        if (session.TenantId != tenantId ||
+            session.ConversationId != conversationId ||
+            session.ExecutionId != executionId ||
+            !StringComparer.Ordinal.Equals(session.AgentId, agentId) ||
+            session.Version <= 0 ||
+            session.OccurredAt == default)
+        {
+            throw new InvalidOperationException("Persisted agent session state does not match its tenant-scoped key.");
         }
     }
 

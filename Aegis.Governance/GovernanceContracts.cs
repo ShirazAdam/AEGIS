@@ -394,9 +394,9 @@ public sealed class ExecutionScope
         MaximumDataClassification = maximumDataClassification;
     }
 
-    internal static ExecutionScope Denied(Guid tenantId, string subjectId)
+    internal static ExecutionScope Denied(Guid tenantId, string subjectId, Guid? requestedExecutionId = null)
     {
-        var executionId = Guid.NewGuid();
+        var executionId = requestedExecutionId ?? Guid.NewGuid();
         return new ExecutionScope(
             Guid.NewGuid(),
             executionId,
@@ -481,6 +481,12 @@ public interface IScopeManager
     ValueTask<ExecutionScope> ResolveAsync(
         Guid tenantId,
         string subjectId,
+        CancellationToken cancellationToken = default);
+
+    ValueTask<ExecutionScope> ResolveForExecutionAsync(
+        Guid tenantId,
+        string subjectId,
+        Guid executionId,
         CancellationToken cancellationToken = default);
 
     ExecutionScope CreateAgentScope(ExecutionScope parent, AgentScopeDelegationRequest request);
@@ -640,6 +646,22 @@ public interface IDataAuthorisation : IDataAccessAuthoriser
         GovernanceResource resource,
         string action,
         Guid? executionNodeId = null,
+        CancellationToken cancellationToken = default);
+}
+
+public interface IExecutionScopedDataAccessAuthoriser : IDataAccessAuthoriser
+{
+    ValueTask<DataAuthorisationDecision> AuthoriseAsync(
+        DataAuthorisationRequest request,
+        ExecutionScope scope,
+        CancellationToken cancellationToken = default);
+}
+
+public interface IExecutionScopedDataContextProvider : IDataContextProvider
+{
+    ValueTask<DataContextDocument> CreateContextAsync(
+        DataContextRequest request,
+        ExecutionScope scope,
         CancellationToken cancellationToken = default);
 }
 

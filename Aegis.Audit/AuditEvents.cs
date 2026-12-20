@@ -605,6 +605,349 @@ public sealed record ModelRoutingEvent
                 ("unavailableCriteria", UnavailableCriteria.Length == 0 ? null : UnavailableCriteria)));
 }
 
+/// <summary>
+/// Role-based routing decision. Candidates are recorded in operator priority order as
+/// <c>position:providerId/modelId:outcome</c> entries separated by ';'. No prompts or secrets are recorded.
+/// </summary>
+public sealed record ModelRoleRoutingEvent
+{
+    public Guid SelectionId { get; }
+    public string Role { get; }
+    public string DataClassification { get; }
+    public string? PolicyId { get; }
+    public string Outcome { get; }
+    public string ReasonCode { get; }
+    public int CandidateCount { get; }
+    public int EligibleCandidateCount { get; }
+    public string Candidates { get; }
+    public string? ProviderId { get; }
+    public string? ModelId { get; }
+    public int? PriorityPosition { get; }
+
+    public ModelRoleRoutingEvent(
+        Guid selectionId,
+        string role,
+        string dataClassification,
+        string? policyId,
+        string outcome,
+        string reasonCode,
+        int candidateCount,
+        int eligibleCandidateCount,
+        string candidates,
+        string? providerId = null,
+        string? modelId = null,
+        int? priorityPosition = null)
+    {
+        SelectionId = AuditEventValidation.Required(selectionId, nameof(selectionId));
+        Role = AuditEventValidation.Code(role, nameof(role));
+        DataClassification = AuditEventValidation.Code(dataClassification, nameof(dataClassification));
+        PolicyId = policyId is null ? null : AuditEventValidation.Code(policyId, nameof(policyId));
+        Outcome = AuditEventValidation.Code(outcome, nameof(outcome));
+        if (outcome is not ("Selected" or "NoEligibleRoute"))
+        {
+            throw new ArgumentOutOfRangeException(nameof(outcome));
+        }
+
+        ReasonCode = AuditEventValidation.Code(reasonCode, nameof(reasonCode));
+        if (candidateCount < 0 || eligibleCandidateCount < 0 || eligibleCandidateCount > candidateCount)
+        {
+            throw new ArgumentOutOfRangeException(nameof(candidateCount));
+        }
+
+        CandidateCount = candidateCount;
+        EligibleCandidateCount = eligibleCandidateCount;
+        ArgumentNullException.ThrowIfNull(candidates);
+        Candidates = candidates.Length == 0
+            ? string.Empty
+            : AuditEventValidation.Required(candidates, nameof(candidates), 16_384);
+        ProviderId = providerId is null ? null : AuditEventValidation.Required(providerId, nameof(providerId), 64);
+        ModelId = modelId is null ? null : AuditEventValidation.Required(modelId, nameof(modelId), 191);
+        if (priorityPosition is < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(priorityPosition));
+        }
+
+        PriorityPosition = priorityPosition;
+        var selected = outcome == "Selected";
+        if (selected != (ProviderId is not null && ModelId is not null && PriorityPosition is not null) ||
+            selected != (eligibleCandidateCount > 0))
+        {
+            throw new ArgumentException("Selected outcomes require a route and eligible candidates; no-selection outcomes must omit them.");
+        }
+    }
+
+    public AuditEvent ToAuditEvent(
+        Guid tenantId,
+        Guid executionId,
+        string actorId,
+        DateTimeOffset? occurredAt = null) =>
+        AuditEvent.CreateUnpersisted(
+            Guid.NewGuid(),
+            tenantId,
+            executionId,
+            AuditEventKind.Model,
+            "ModelRoleRoutingSelection",
+            actorId,
+            SelectionId,
+            AuditEventPhase.Observed,
+            occurredAt ?? DateTimeOffset.UtcNow,
+            Optional(
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["selectionId"] = SelectionId.ToString("D"),
+                    ["role"] = Role,
+                    ["dataClassification"] = DataClassification,
+                    ["outcome"] = Outcome,
+                    ["reasonCode"] = ReasonCode,
+                    ["candidateCount"] = CandidateCount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    ["eligibleCandidateCount"] = EligibleCandidateCount.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                },
+                ("policyId", PolicyId),
+                ("candidates", Candidates.Length == 0 ? null : Candidates),
+                ("providerId", ProviderId),
+                ("modelId", ModelId),
+                ("priorityPosition", PriorityPosition?.ToString(System.Globalization.CultureInfo.InvariantCulture))));
+}
+
+/// <summary>
+/// One failed attempt on a role route and the fallback decision taken: <c>FallbackToNextRoute</c> only when the
+/// failure is definitely not delivered, otherwise <c>FallbackRefused</c>; <c>NoFurtherRoute</c> when exhausted.
+/// </summary>
+public sealed record ModelRouteFallbackEvent
+{
+    public Guid SelectionId { get; }
+    public Guid OperationId { get; }
+    public Guid AttemptOperationId { get; }
+    public string Role { get; }
+    public int PriorityPosition { get; }
+    public string ProviderId { get; }
+    public string ModelId { get; }
+    public string FailureClass { get; }
+    public string ErrorCode { get; }
+    public string Decision { get; }
+    public int? NextPriorityPosition { get; }
+
+    public ModelRouteFallbackEvent(
+        Guid selectionId,
+        Guid operationId,
+        Guid attemptOperationId,
+        string role,
+        int priorityPosition,
+        string providerId,
+        string modelId,
+        string failureClass,
+        string errorCode,
+        string decision,
+        int? nextPriorityPosition = null)
+    {
+        SelectionId = AuditEventValidation.Required(selectionId, nameof(selectionId));
+        OperationId = AuditEventValidation.Required(operationId, nameof(operationId));
+        AttemptOperationId = AuditEventValidation.Required(attemptOperationId, nameof(attemptOperationId));
+        Role = AuditEventValidation.Code(role, nameof(role));
+        if (priorityPosition < 1 || nextPriorityPosition <= priorityPosition)
+        {
+            throw new ArgumentOutOfRangeException(nameof(priorityPosition));
+        }
+
+        PriorityPosition = priorityPosition;
+        ProviderId = AuditEventValidation.Required(providerId, nameof(providerId), 64);
+        ModelId = AuditEventValidation.Required(modelId, nameof(modelId), 191);
+        FailureClass = AuditEventValidation.Code(failureClass, nameof(failureClass));
+        ErrorCode = AuditEventValidation.Code(errorCode, nameof(errorCode));
+        Decision = AuditEventValidation.Code(decision, nameof(decision));
+        if (decision is not ("FallbackToNextRoute" or "FallbackRefused" or "NoFurtherRoute") ||
+            (decision == "FallbackToNextRoute") != (nextPriorityPosition is not null))
+        {
+            throw new ArgumentOutOfRangeException(nameof(decision));
+        }
+
+        NextPriorityPosition = nextPriorityPosition;
+    }
+
+    public AuditEvent ToAuditEvent(
+        Guid tenantId,
+        Guid executionId,
+        string actorId,
+        DateTimeOffset? occurredAt = null) =>
+        AuditEvent.CreateUnpersisted(
+            Guid.NewGuid(),
+            tenantId,
+            executionId,
+            AuditEventKind.Model,
+            "ModelRouteFallback",
+            actorId,
+            OperationId,
+            AuditEventPhase.Observed,
+            occurredAt ?? DateTimeOffset.UtcNow,
+            Optional(
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["selectionId"] = SelectionId.ToString("D"),
+                    ["attemptOperationId"] = AttemptOperationId.ToString("D"),
+                    ["role"] = Role,
+                    ["priorityPosition"] = PriorityPosition.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    ["providerId"] = ProviderId,
+                    ["modelId"] = ModelId,
+                    ["failureClass"] = FailureClass,
+                    ["errorCode"] = ErrorCode,
+                    ["decision"] = Decision
+                },
+                ("nextPriorityPosition", NextPriorityPosition?.ToString(System.Globalization.CultureInfo.InvariantCulture))));
+}
+
+/// <summary>
+/// Conversation history loaded before role routing. Records counts and classifications only, never content. The
+/// effective classification is the highest of the requested classification, any projected context ceiling and every
+/// turn ever recorded in the conversation.
+/// </summary>
+public sealed record ConversationHistoryLoadEvent
+{
+    public Guid OperationId { get; }
+    public Guid ConversationId { get; }
+    public long Version { get; }
+    public int RetainedTurnCount { get; }
+    public long EvictedTurnCount { get; }
+    public string? HistoryClassification { get; }
+    public string RequestClassification { get; }
+    public string EffectiveClassification { get; }
+
+    public ConversationHistoryLoadEvent(
+        Guid operationId,
+        Guid conversationId,
+        long version,
+        int retainedTurnCount,
+        long evictedTurnCount,
+        string? historyClassification,
+        string requestClassification,
+        string effectiveClassification)
+    {
+        OperationId = AuditEventValidation.Required(operationId, nameof(operationId));
+        ConversationId = AuditEventValidation.Required(conversationId, nameof(conversationId));
+        if (version < 0 || retainedTurnCount < 0 || evictedTurnCount < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(version));
+        }
+
+        Version = version;
+        RetainedTurnCount = retainedTurnCount;
+        EvictedTurnCount = evictedTurnCount;
+        HistoryClassification = historyClassification is null
+            ? null
+            : AuditEventValidation.Code(historyClassification, nameof(historyClassification));
+        RequestClassification = AuditEventValidation.Code(requestClassification, nameof(requestClassification));
+        EffectiveClassification = AuditEventValidation.Code(effectiveClassification, nameof(effectiveClassification));
+    }
+
+    public AuditEvent ToAuditEvent(
+        Guid tenantId,
+        Guid executionId,
+        string actorId,
+        DateTimeOffset? occurredAt = null) =>
+        AuditEvent.CreateUnpersisted(
+            Guid.NewGuid(),
+            tenantId,
+            executionId,
+            AuditEventKind.Model,
+            "ConversationHistoryLoaded",
+            actorId,
+            OperationId,
+            AuditEventPhase.Observed,
+            occurredAt ?? DateTimeOffset.UtcNow,
+            Optional(
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["conversationId"] = ConversationId.ToString("D"),
+                    ["historyVersion"] = Version.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    ["retainedTurnCount"] = RetainedTurnCount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    ["evictedTurnCount"] = EvictedTurnCount.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    ["requestClassification"] = RequestClassification,
+                    ["effectiveClassification"] = EffectiveClassification
+                },
+                ("historyClassification", HistoryClassification)));
+}
+
+/// <summary>
+/// The outcome of recording a completed exchange in conversation history: <c>Appended</c>, <c>AlreadyRecorded</c>,
+/// <c>VersionConflict</c>, <c>OperationConflict</c> or <c>Failed</c>. Content is represented only by its SHA-256 digest.
+/// </summary>
+public sealed record ConversationHistoryAppendEvent
+{
+    public Guid OperationId { get; }
+    public Guid AttemptOperationId { get; }
+    public Guid ConversationId { get; }
+    public string Outcome { get; }
+    public long LoadedVersion { get; }
+    public long? RecordedVersion { get; }
+    public string ProviderId { get; }
+    public string ModelId { get; }
+    public string? ErrorCode { get; }
+    public string? ExchangeHash { get; }
+
+    public ConversationHistoryAppendEvent(
+        Guid operationId,
+        Guid attemptOperationId,
+        Guid conversationId,
+        string outcome,
+        long loadedVersion,
+        long? recordedVersion,
+        string providerId,
+        string modelId,
+        string? errorCode = null,
+        string? exchangeHash = null)
+    {
+        OperationId = AuditEventValidation.Required(operationId, nameof(operationId));
+        AttemptOperationId = AuditEventValidation.Required(attemptOperationId, nameof(attemptOperationId));
+        ConversationId = AuditEventValidation.Required(conversationId, nameof(conversationId));
+        Outcome = AuditEventValidation.Code(outcome, nameof(outcome));
+        if (outcome is not ("Appended" or "AlreadyRecorded" or "VersionConflict" or "OperationConflict" or "Failed") ||
+            (outcome is "Appended" or "AlreadyRecorded") != (recordedVersion is not null))
+        {
+            throw new ArgumentOutOfRangeException(nameof(outcome));
+        }
+
+        if (loadedVersion < 0 || recordedVersion < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(loadedVersion));
+        }
+
+        LoadedVersion = loadedVersion;
+        RecordedVersion = recordedVersion;
+        ProviderId = AuditEventValidation.Required(providerId, nameof(providerId), 64);
+        ModelId = AuditEventValidation.Required(modelId, nameof(modelId), 191);
+        ErrorCode = errorCode is null ? null : AuditEventValidation.Code(errorCode, nameof(errorCode));
+        ExchangeHash = AuditEventValidation.OptionalHash(exchangeHash, nameof(exchangeHash));
+    }
+
+    public AuditEvent ToAuditEvent(
+        Guid tenantId,
+        Guid executionId,
+        string actorId,
+        DateTimeOffset? occurredAt = null) =>
+        AuditEvent.CreateUnpersisted(
+            Guid.NewGuid(),
+            tenantId,
+            executionId,
+            AuditEventKind.Model,
+            "ConversationHistoryAppendOutcome",
+            actorId,
+            OperationId,
+            AuditEventPhase.Observed,
+            occurredAt ?? DateTimeOffset.UtcNow,
+            Optional(
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["conversationId"] = ConversationId.ToString("D"),
+                    ["attemptOperationId"] = AttemptOperationId.ToString("D"),
+                    ["outcome"] = Outcome,
+                    ["loadedVersion"] = LoadedVersion.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                    ["providerId"] = ProviderId,
+                    ["modelId"] = ModelId
+                },
+                ("recordedVersion", RecordedVersion?.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                ("errorCode", ErrorCode),
+                ("exchangeSha256", ExchangeHash)));
+}
+
 public sealed record ProviderExecutionEvent
 {
     public string ProviderId { get; }
@@ -623,6 +966,11 @@ public sealed record ProviderExecutionEvent
     public string CostKnowledge { get; }
     public decimal? CostAmount { get; }
     public string? CostCurrency { get; }
+    public int? HistoryTurnCount { get; }
+    public int? HistoryOmittedTurnCount { get; }
+    public string? HistoryHash { get; }
+    public Guid? OriginalOperationId { get; }
+    public bool ReconciliationOnly { get; }
 
     public ProviderExecutionEvent(
         string providerId,
@@ -640,7 +988,12 @@ public sealed record ProviderExecutionEvent
         long? outputTokens = null,
         string costKnowledge = "Unknown",
         decimal? costAmount = null,
-        string? costCurrency = null)
+        string? costCurrency = null,
+        int? historyTurnCount = null,
+        int? historyOmittedTurnCount = null,
+        string? historyHash = null,
+        Guid? originalOperationId = null,
+        bool reconciliationOnly = false)
     {
         ProviderId = AuditEventValidation.Required(providerId, nameof(providerId), 64);
         ModelId = AuditEventValidation.Required(modelId, nameof(modelId), 191);
@@ -689,6 +1042,18 @@ public sealed record ProviderExecutionEvent
         CostKnowledge = costKnowledge;
         CostAmount = costAmount;
         CostCurrency = costCurrency;
+        if (historyTurnCount < 0 || historyOmittedTurnCount < 0 ||
+            (historyTurnCount is null) != (historyHash is null) ||
+            (historyTurnCount is null) != (historyOmittedTurnCount is null))
+        {
+            throw new ArgumentException("History audit values must be non-negative and supplied together.");
+        }
+
+        HistoryTurnCount = historyTurnCount;
+        HistoryOmittedTurnCount = historyOmittedTurnCount;
+        HistoryHash = AuditEventValidation.OptionalHash(historyHash, nameof(historyHash));
+        OriginalOperationId = originalOperationId;
+        ReconciliationOnly = reconciliationOnly;
     }
 
     public AuditEvent ToAuditEvent(
@@ -723,7 +1088,12 @@ public sealed record ProviderExecutionEvent
                 ("inputTokens", InputTokens?.ToString(System.Globalization.CultureInfo.InvariantCulture)),
                 ("outputTokens", OutputTokens?.ToString(System.Globalization.CultureInfo.InvariantCulture)),
                 ("costAmount", CostAmount?.ToString(System.Globalization.CultureInfo.InvariantCulture)),
-                ("costCurrency", CostCurrency)));
+                ("costCurrency", CostCurrency),
+                ("historyTurnCount", HistoryTurnCount?.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                ("historyOmittedTurnCount", HistoryOmittedTurnCount?.ToString(System.Globalization.CultureInfo.InvariantCulture)),
+                ("historySha256", HistoryHash),
+                ("originalOperationId", OriginalOperationId?.ToString("D")),
+                ("reconciliationOnly", ReconciliationOnly ? "True" : null)));
 }
 
 public sealed record ValidationEvent

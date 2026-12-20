@@ -1,12 +1,18 @@
 using Aegis.Audit;
+using Aegis.Agents;
+using Aegis.Api;
 using Aegis.ExecutionGraph;
 using Aegis.Governance;
 using Aegis.Mcp;
 using Aegis.Observability;
 using Aegis.Orleans;
+using Aegis.Orchestration;
 using Aegis.Persistence;
 using Aegis.Providers;
+using Aegis.Tools;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.IdentityModel.Tokens;
 using Orleans.Configuration;
 using Orleans.Hosting;
 
@@ -15,6 +21,7 @@ builder.Services.AddAegisAgentFramework();
 builder.Services.AddAegisProviderFramework();
 builder.Services.AddAegisMcp();
 var connectionString = builder.Configuration.GetConnectionString("ExecutionGraph");
+var goalSubmissionEnabled = builder.Configuration.GetValue<bool>("Aegis:GoalSubmission:Enabled");
 
 if (args.Contains("--migrate-execution-graph", StringComparer.OrdinalIgnoreCase))
 {
@@ -28,6 +35,59 @@ if (args.Contains("--migrate-execution-graph", StringComparer.OrdinalIgnoreCase)
     return;
 }
 
+var authority = builder.Configuration["Aegis:Authentication:Authority"];
+var audience = builder.Configuration["Aegis:Authentication:Audience"];
+var oidcConfigured = !string.IsNullOrWhiteSpace(authority) && !string.IsNullOrWhiteSpace(audience);
+builder.Services
+    .AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
+    .AddJwtBearer(options =>
+    {
+        options.MapInboundClaims = false;
+        if (!oidcConfigured)
+        {
+            options.Events = new JwtBearerEvents
+            {
+                OnMessageReceived = context =>
+                {
+                    if (context.Request.Headers.Authorization.Count > 0)
+                    {
+                        context.Fail("OIDC authority and audience are not configured.");
+                    }
+
+                    return Task.CompletedTask;
+                }
+            };
+            return;
+        }
+
+        options.Authority = authority;
+        options.Audience = audience;
+        options.RequireHttpsMetadata = !builder.Environment.IsDevelopment();
+        options.TokenValidationParameters = new TokenValidationParameters
+        {
+            ValidateIssuer = true,
+            ValidateAudience = true,
+            ValidateIssuerSigningKey = true,
+            NameClaimType = "sub"
+        };
+    });
+builder.Services.AddAuthorization();
+builder.Services.AddHttpContextAccessor();
+builder.Services.AddSingleton<ExecutionIdentityAccessor>();
+builder.Services.AddSingleton<ITrustedExecutionIdentityAccessor>(services =>
+    services.GetRequiredService<ExecutionIdentityAccessor>());
+builder.Services.AddSingleton<ConfiguredExecutionGrants>();
+builder.Services.AddSingleton<IExecutionScopeGrantResolver>(services =>
+    services.GetRequiredService<ConfiguredExecutionGrants>());
+builder.Services.AddSingleton<IPolicyEngine>(services =>
+    services.GetRequiredService<ConfiguredExecutionGrants>());
+builder.Services.AddSingleton<IScopeManager, ScopeManager>();
+builder.Services.AddSingleton<ProviderAgentDelegation>();
+builder.Services.AddSingleton<ExecutionScopeContext>();
+builder.Services.AddSingleton<ExecutionScopeTicketService>();
+builder.Services.AddSingleton<ICurrentExecutionScopeAccessor, RequestCurrentExecutionScopeAccessor>();
+builder.Services.AddSingleton<IGoalResponseProtector, GoalResponseProtector>();
+
 builder.Services.AddSingleton<IExecutionGraph>(_ =>
     new SqlServerExecutionGraph(connectionString
         ?? throw new InvalidOperationException("Set ConnectionStrings:ExecutionGraph to enable graph storage.")));
@@ -40,12 +100,6 @@ builder.Services.AddSingleton<IAuthorisationAuditSink>(services =>
     new ExecutionGraphAuthorisationAuditSink(
         services.GetRequiredService<IExecutionGraph>(),
         services.GetRequiredService<IAuditEventStore>()));
-builder.Services.TryAddSingleton<ICurrentExecutionScopeAccessor, MissingExecutionScopeAccessor>();
-builder.Services.TryAddSingleton<IPolicyEngine>(_ =>
-    new StaticPolicyEngine(
-        Array.Empty<CapabilityDefinition>(),
-        Array.Empty<GovernanceRole>(),
-        Array.Empty<GovernancePolicy>()));
 builder.Services.TryAddSingleton<IAuthorisationService>(services =>
     new AuthorisationService(
         services.GetRequiredService<IPolicyEngine>(),
@@ -58,8 +112,94 @@ builder.Services.TryAddSingleton<IRuntimeOperationAuthorizer, GovernedRuntimeOpe
 
 if (!string.IsNullOrWhiteSpace(connectionString))
 {
+    builder.Services.AddSingleton<IGoalWorkStore>(_ => new SqlServerGoalWorkStore(connectionString));
+    builder.Services.AddSingleton<IProviderExecutionLedger>(_ => new SqlServerProviderExecutionLedger(connectionString));
+    builder.Services.AddSingleton<IGraphOutboxStore>(_ => new SqlServerGraphOutboxStore(connectionString));
+    builder.Services.AddSingleton<GoalSubmissionService>();
+    builder.Services.AddSingleton<GoalResponseService>();
+}
+
+if (builder.Configuration.GetValue<bool>("Aegis:GraphOutbox:Enabled"))
+{
+    if (string.IsNullOrWhiteSpace(connectionString))
+    {
+        throw new InvalidOperationException(
+            "Set ConnectionStrings:ExecutionGraph before enabling graph outbox delivery.");
+    }
+
+    if (!builder.Services.Any(descriptor => descriptor.ServiceType == typeof(IGraphOutboxSink)))
+    {
+        throw new InvalidOperationException(
+            "Register an IGraphOutboxSink implementation before enabling graph outbox delivery.");
+    }
+
+    builder.Services.AddTransient<GraphOutboxPublisher>();
+    builder.Services.AddHostedService<GraphOutboxBackgroundService>();
+}
+
+var modelProviderSection = builder.Configuration.GetSection("Aegis:ModelProvider");
+var modelRosterConfigured = builder.Configuration.GetSection(ModelRoster.ConfigurationSectionPath).Exists();
+if (modelRosterConfigured && modelProviderSection.Exists())
+{
+    throw new InvalidOperationException(
+        "Configure either Aegis:ModelRoster or the legacy Aegis:ModelProvider section, not both. " +
+        "To migrate, move the legacy provider into the roster as a provider entry with a CredentialReference.");
+}
+
+if (modelRosterConfigured)
+{
+    builder.Services.AddAegisModelRoster(builder.Configuration);
+}
+else if (modelProviderSection.Exists())
+{
+    builder.Services.Configure<OpenAiCompatibleProviderOptions>(modelProviderSection);
+    builder.Services.AddHttpClient<OpenAiCompatibleProvider>()
+        .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+    builder.Services.AddSingleton<IExecutionProvider>(services =>
+        services.GetRequiredService<OpenAiCompatibleProvider>());
+}
+
+var goalWorkerEnabled = builder.Configuration.GetValue<bool>("Aegis:GoalWorker:Enabled");
+if (goalWorkerEnabled)
+{
+    throw new InvalidOperationException(
+        "Goal dispatch remains disabled until its SQL Server recovery and end-to-end execution path are verified.");
+}
+
+if (goalSubmissionEnabled)
+{
+    if (string.IsNullOrWhiteSpace(connectionString))
+    {
+        throw new InvalidOperationException(
+            "Set ConnectionStrings:ExecutionGraph before enabling goal submission.");
+    }
+
+    if (string.IsNullOrWhiteSpace(builder.Configuration["Aegis:GoalResponses:KeyId"]))
+    {
+        throw new InvalidOperationException(
+            "Configure Aegis:GoalResponses:KeyId before enabling goal submission and response retrieval.");
+    }
+}
+
+if (!string.IsNullOrWhiteSpace(connectionString))
+{
+    // Provider-neutral conversation history is enabled only with Orleans storage and its own encryption key.
+    var conversationHistoryEnabled = builder.Configuration
+        .GetSection(ConversationHistoryProtector.ConfigurationSectionPath)
+        .Exists();
+    if (conversationHistoryEnabled)
+    {
+        // Validate keys at startup rather than on first use.
+        var conversationHistoryProtector = new ConversationHistoryProtector(builder.Configuration);
+        builder.Services.AddSingleton<IConversationHistoryProtector>(conversationHistoryProtector);
+        builder.Services.AddSingleton<IConversationHistoryStore, GrainConversationHistoryStore>();
+    }
+
     builder.Host.UseOrleans(siloBuilder =>
     {
+        siloBuilder.ConfigureServices(services =>
+            services.AddSingleton<IAgentSessionStateProtector>(_ =>
+                new AgentSessionStateProtector(builder.Configuration)));
         siloBuilder.Configure<ClusterOptions>(options =>
         {
             options.ClusterId = builder.Configuration["Orleans:ClusterId"] ?? "aegis-local";
@@ -85,6 +225,17 @@ if (!string.IsNullOrWhiteSpace(connectionString))
 
 var app = builder.Build();
 
+app.UseAuthentication();
+app.UseAuthorization();
 app.MapGet("/", () => "Hello World!");
-
+if (goalSubmissionEnabled)
+{
+    _ = app.Services.GetRequiredService<IGoalResponseProtector>();
+    _ = app.Services.GetRequiredService<ExecutionScopeTicketService>();
+    app.MapGoalSubmission();
+}
 app.Run();
+
+public partial class Program
+{
+}

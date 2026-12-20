@@ -18,6 +18,29 @@ public sealed class ScopeManager : IScopeManager
         string subjectId,
         CancellationToken cancellationToken = default)
     {
+        return await ResolveCoreAsync(tenantId, subjectId, null, cancellationToken);
+    }
+
+    public async ValueTask<ExecutionScope> ResolveForExecutionAsync(
+        Guid tenantId,
+        string subjectId,
+        Guid executionId,
+        CancellationToken cancellationToken = default)
+    {
+        if (executionId == Guid.Empty)
+        {
+            throw new ArgumentException("An execution identifier is required.", nameof(executionId));
+        }
+
+        return await ResolveCoreAsync(tenantId, subjectId, executionId, cancellationToken);
+    }
+
+    private async ValueTask<ExecutionScope> ResolveCoreAsync(
+        Guid tenantId,
+        string subjectId,
+        Guid? executionId,
+        CancellationToken cancellationToken)
+    {
         if (tenantId == Guid.Empty)
         {
             throw new ArgumentException("A tenant identifier is required.", nameof(tenantId));
@@ -31,13 +54,13 @@ public sealed class ScopeManager : IScopeManager
             currentIdentity.TenantId != tenantId ||
             !StringComparer.Ordinal.Equals(currentIdentity.SubjectId, subjectId))
         {
-            return ExecutionScope.Denied(tenantId, subjectId);
+            return ExecutionScope.Denied(tenantId, subjectId, executionId);
         }
 
         var grant = await _grantResolver.ResolveAsync(currentIdentity, cancellationToken);
         if (grant is null)
         {
-            return ExecutionScope.Denied(tenantId, subjectId);
+            return ExecutionScope.Denied(tenantId, subjectId, executionId);
         }
 
         if (grant.Identity.TenantId != tenantId ||
@@ -57,10 +80,9 @@ public sealed class ScopeManager : IScopeManager
                 grant.MaximumAgentDelegationDepth)
             : null;
 
-        var executionId = Guid.NewGuid();
         return new ExecutionScope(
             Guid.NewGuid(),
-            executionId,
+            executionId ?? Guid.NewGuid(),
             parentScopeId: null,
             identity,
             isAuthenticated: true,

@@ -1,0 +1,265 @@
+# Aegis handover
+
+## Snapshot
+
+This is a point-in-time handover of the code and discussion as at 11 December 2026. Progress may have changed: inspect the current branch, worktree, source and test results before continuing. The detailed [README](../README.md) contains design and operational background, but some older sections predate the goal-execution work; where they differ, verify the current code, especially `Aegis.Api\Program.cs`.
+
+- Repository: `https://github.com/ShirazAdam/AEGIS.git`.
+- Feature branch: `shirazadam-dotnet-11-solution-scaffold`; its observed remote head and the code baseline for this handover were `1a2b672c7dc5013e9a62e39d5fbcf572deb87d41`. This handover is a later **local-only** commit at creation; it will be available from origin only after that commit is pushed. The observed `origin/master` was `941f871ee26213a2190fd510deb278b77dcd5041`.
+- Recent work: `4fbd105` added guarded goal-execution foundations; `fc3fcb1` added framework reasoning, encrypted responses and recovery work; `1a2b672` enabled governed context projection for the non-delegated reasoning path.
+- The goal-execution slice is **not operational or production-ready**. Goal submission is opt-in and the worker is deliberately blocked at host startup. The controlled SQL-backed test host exercises the full path without enabling the production worker.
+
+## Purpose and principles
+
+Aegis means Agent Execution Graph Interconnected System. It is an **agent operating system**, not an agent framework. Goals are primary and the execution graph is the conceptual system of record. Context is projected rather than copied, every fact needs provenance, and agents never authorise themselves. Runtime governance must control agent, model, tool and data access; actions, model choices, MCP calls and data access must be auditable.
+
+Microsoft Orleans is the execution runtime; Microsoft Agent Framework is the reasoning runtime. The Data Context Layer abstracts sources. Providers and cloud dependencies remain interchangeable. Preserve tenant isolation, fail-closed authorisation and mandatory audit, Clean Architecture, immutable records where practical, asynchronous APIs and unit-testable services. Treat external descriptions, model output and tool output as untrusted. Do not promise exactly-once external effects.
+
+The solution targets .NET 11. Project references are checked for cycles in `Aegis.ArchitectureTests`. `Aegis.Api` is the composition host; core/contracts are in `Aegis.Abstractions`, `Aegis.Core`, `Aegis.Models` and the domain-specific projects. Some projects remain scaffolding; notably `Aegis.Web` is a separate placeholder host returning `Hello World!`, not a finished user interface.
+
+## What exists
+
+| Area | Implemented foundation and important limits |
+| --- | --- |
+| Execution graph | `Aegis.ExecutionGraph` has storage-neutral graph contracts, node and relationship types, traversal and decision tracing. `Aegis.Persistence` implements an append-only tenant-scoped SQL Server graph, dependency closure, graph audit and transactional graph outbox. A transport-neutral publisher, SQL lease store and opt-in polling worker exist; no sink, broker or retention policy is configured. Neo4j, Cosmos Graph and Neptune are future providers, not implemented. |
+| Governance and identity | Trusted tenant/subject resolution, scoped grants, constrained agent delegation, static explicit-allow policy with deny precedence, governed executors and mandatory audit are implemented. The API has configurable JWT bearer validation and configuration-based grants; it supplies no grants or identity provider by default. Callers must not use tenant or subject headers as identity. |
+| Audit and replay | SQL and in-memory audit stores, SQL per-execution hash chains, graph policy evidence and replay of recorded events exist. Replay reports integrity and incomplete operations; it does not rerun effects or reconstruct all unrecorded actions. Audit and graph changes are not universally one transaction. |
+| Orleans | Grain foundations cover goals, tasks, conversations, planning, domain/SME metadata, validation, graph, catalogue, policy and audit; SQL storage, clustering and reminders have migrations. Reminders mark tasks ready, not execute models. Grain state is a projection; cross-store operations are not atomic. Agent-session JSON is AES-GCM protected in new and rewritten conversation state; public grain reads remain plaintext-facing and audit hashes remain over plaintext. Existing JSON snapshots are read as legacy plaintext and are encrypted on the next successful conversation-state write. Untouched historical conversations can therefore still contain plaintext until written or explicitly migrated. |
+| Agent Framework and providers | Governed Agent Framework wrappers and a single-turn provider-backed bridge exist. `OpenAiCompatibleProvider` is configurable, requires an explicitly supplied endpoint and model IDs, supports `Bearer`, `api-key` header and (loopback only) unauthenticated modes plus an optional `api-version` query, and has a controlled HTTP test transport. It is not proof of a live provider connection. Model audit records hashes and outcome rather than raw prompts and responses; uncertain outcomes are not automatically retried. Refused/unresolvable connections and explicit 401/403 credential refusals are reported as `Rejected` (definitely not executed). |
+| Model routing | Operator-supplied capability profiles, eligibility filtering, model authorisation, deterministic ranking and audited selection/no-selection exist. The roster supports local OpenAI-compatible servers, Microsoft Foundry and AWS Bedrock Converse with role-based priorities, classification ceilings and audited safe fallback. Role-routed executions can share an encrypted, provider-neutral conversation history across all three, classified at its most sensitive turn (see [Shared conversation history](#shared-conversation-history)). Family labels do not imply prices, benchmarks or live availability. The goal worker does not use role routing yet. |
+| Data Context | Source, asset, field, classification and lineage contracts; an in-memory catalogue; governed discovery and metadata projection exist. Projection filters by asset/field authorisation and classification, retains provenance and reports omissions. There are no actual source connectors, durable metadata catalogue, source-row retrieval or source credential flows. |
+| MCP | A governed local registry, discovery, server/tool authorisation and audit contracts exist. No remote MCP transport, server authentication, remote discovery or Agent Framework MCP adapter is wired. MCP tool calls are not yet represented as graph tool-invocation provenance. |
+| Observability | Audit instrumentation exposes an activity source and meter. No OpenTelemetry SDK/exporter is configured by the solution. |
+
+### Guarded goal path
+
+The intended path is authenticated submission -> trusted tenant/subject scope and explicit policy -> SQL goal/task graph records, audit and work queue -> leased Orleans-backed dispatch -> governed local `goal.metrics` tool -> governed model reasoning -> encrypted result -> authorised, audited retrieval. Current code includes:
+
+- `GoalSubmissionEndpoints` defines opt-in `POST /api/goals` and `GET /api/goals/{executionId}/response`. POST requires one GUID `Idempotency-Key`. Accepted work is queued, **not** evidence of execution.
+- Goal text is stored in the graph; protect the database, backups and access accordingly. The encrypted response design does not encrypt that goal text.
+- `SqlServerGoalWorkStore` implements transactional submission, leases and fencing, bounded retry/backoff, audit writes and encrypted completion. Submission validates that the supplied SHA-256 digest matches the UTF-8 goal text before opening SQL. The [provider ledger](#provider-recovery) gates retries and recovery.
+- `SqlServerGoalEndToEndTests` starts the API with its SQL-backed Orleans silo and uses locally signed JWTs and an in-process HTTP handler for the OpenAI-compatible adapter. It verifies the SQL queue, durable dispatch-grain state, governed `goal.metrics` output reaching Microsoft Agent Framework reasoning, encrypted responses and authorised retrieval. It also checks idempotent submission, cross-tenant and cross-subject denial, audit failures, key rotation, pre-dispatch recovery after a silo restart, and stale or duplicate dispatch fencing. Expired in-flight work is not replayed after restart. The tests restart the host cleanly and set SQL lease timestamps to simulate expiry; they do not simulate abrupt process or network loss, or prove exactly-once execution at an external provider.
+- The test host registers and starts `GoalWorkDispatcher` explicitly. Provider calls remain outside grain turns. `Aegis:GoalWorker:Enabled=true` still intentionally throws in `Program.cs`; the production host does not start the worker.
+- AES-GCM response encryption binds tenant, execution and work IDs as associated data. Retrieval requires the exact tenant, execution and subject, policy approval and audit; a digest is checked after decryption. Protection always uses the configured active key; configured previous keys are decryption-only. For rotation, configure the new active key and add each retained former key to `PreviousKeys`. Retain every key needed by stored responses securely: removing a previous key makes responses encrypted with it unreadable. Key retirement and rotation lifecycle automation are not implemented.
+- Orleans agent-session encryption binds tenant, conversation, execution, agent ID and session version as associated data. The storage envelope is versioned and uses the same shared AES-GCM key-ring primitive; active keys encrypt, while configured previous keys only decrypt. Legacy JSON remains readable and is encrypted on the next successful conversation turn or session write, including other legacy sessions in that conversation. This lazy migration avoids dropping existing state, but it does not immediately encrypt inactive historical conversations; use an explicit, backed-up migration before claiming complete at-rest coverage. Missing/invalid keys, unknown key IDs, malformed envelopes, scope mismatches and tampering fail closed. Keep the active and retained previous keys secure and available to every silo that reads the corresponding state.
+- The graph outbox publisher claims one tenant's message with a SQL lease and fencing token, calls a host-provided sink, and acknowledges only after acceptance. The API has an opt-in polling worker configured with explicit tenant IDs, a bounded lease, poll interval and retry delay. Sink failures are logged and scheduled for retry; expired claims are reclaimable. Delivery is at least once: acceptance followed by a crash, cancellation or lost lease can cause duplicates. Sinks/consumers must durably deduplicate by `OutboxId`. No broker, sink, dead-letter policy or retention is configured; the host must explicitly provide and operate them. SQL delivery and recovery require verification against an isolated database before use.
+- The single-turn reasoning bridge supports governed Data Context for non-delegated and delegated provider executions. For delegated calls, it passes an explicit agent scope containing only the requested assets' existing data permissions and boundaries, and preserves the parent's classification ceiling. Scope-aware providers and authorisers are required; missing or mismatched scope is rejected, with no ambient/root-scope fallback. The goal worker does not request context. No streaming or provider-hosted tool bypass is enabled.
+
+Start with `Aegis.Api\Program.cs`, `Aegis.Api\GoalWorkDispatcher.cs`, `Aegis.Orchestration\GoalWorkContracts.cs`, `Aegis.Persistence\SqlServerGoalWorkStore.cs` and `Aegis.Providers\ProviderFrameworkReasoning.cs`. Relevant tests include `Aegis.IntegrationTests\SqlServerGoalWorkTests.cs`, `OrleansRuntimeTests.cs`, `GoalResponseTests.cs` and `Aegis.UnitTests\ProviderFrameworkTests.cs`. SQL scripts are under `Aegis.Persistence\Migrations`.
+
+### Provider recovery
+
+API 1.0.6 adds `011_ProviderExecutions`. Stop older workers first. Apply all migrations explicitly, grant runtime read/insert/update access to `dbo.ProviderExecutions` and keep it in the same consistent backup as `ExecutionWorkItems`, responses, graph, audit and Orleans state. Never expire or restore ledger entries independently. No pruning or operator resolution endpoint exists. There is no new enablement switch. `Program.cs` registers SQL tracking with `ConnectionStrings:ExecutionGraph`; custom hosts without `IProviderExecutionLedger` have process-local duplicate suppression only.
+
+1. Correlate `dbo.ExecutionWorkItems`, `dbo.ProviderExecutions` and `dbo.ExecutionAuditEvents` by tenant, execution and operation. The first provider audit uses the operation ID; later attempts use distinct audit IDs with `originalOperationId` and, for lookups, `reconciliationOnly`. Incomplete historical starts remain visible. A pre-migration provider audit without a ledger row blocks resubmission; missing evidence after a goal dispatch never proves non-delivery.
+2. `Pending -> Leased -> Dispatching` in the queue records the goal boundary. The grain records a claim, not a provider result. The service reauthorises each attempt, binds a SHA-256 fingerprint to subject, actor, agent, role, provider, model, conversation, input (including instructions, context and selected history), routing mode and recovery namespace. It reserves `NotStarted`, writes the provider start audit and commits `Dispatching` before execution. SQL checks the work lease, provider token, attempt and SQL clock. Standalone leases last two minutes; goal calls inherit the goal deadline. No database transaction spans the external call.
+3. A confirmed provider, model and agent terminal audit permits `Completed` with an output hash. Goal completion additionally checks that this attempt confirmed the same hash before publishing the encrypted response. A proven pre-start abandonment or audited allow-listed refusal permits `Rejected -> NotStarted` on an identical request. The goal returns to `Pending` with `ProviderRejected`. Retry delay is five seconds times the attempt number; there are at most five goal claims in total. A different input, scope binding, model or recovery namespace cannot override a reservation.
+4. After possible delivery, cancellation, timeout, unknown failure, expiry or missing terminal audit, withhold output. Expiry recovery runs on queue polling (standalone operations on the next claim), not a timer that resubmits. `Dispatching -> Uncertain` never authorises another execution. A completed provider call with no committed goal response also needs recovery. If the original adapter supports read-only lookup, SQL can queue `ReconciliationPending` with `ProviderRecoveryOnly=1`; the new worker repeats governance and local metrics, but the provider receives only a scoped lookup, not another execution. A confirmed result must match tenant, execution, operation, provider, model and any existing output hash. Failed lookup parks the goal; interrupted lookup can be reclaimed within the attempt bound.
+5. For parked `Uncertain` work, preserve evidence, check the provider's authoritative records for the original scoped operation and escalate unresolved cases. Do not reset leases, clear rows, change routes or mint a fresh ID. A missing result or failed lookup does not exclude a request still in flight. A provider must implement `IProviderOperationReconciler` and change its non-secret `RecoveryNamespace` when the provider account, deployment or key domain changes. Neither OpenAI-compatible nor Bedrock currently does so. An idempotency flag or header alone is insufficient. No distributed exactly-once guarantee is made.
+
+Controlled tests expire SQL leases during a paused call, restart the test host, fence late writers and exercise retrieval with an in-process fake. This is not an abrupt process kill, a simultaneous multi-silo test or proof of a live provider's behaviour. Keep the worker gate closed. Role routing and shared history remain a separate dependent slice: first design durable logical-to-route attempt binding and recovery against the original history version so a changed roster or history cannot introduce a second effect.
+
+## Configuration and safe transfer
+
+Pushing the Git branch transfers source and migration scripts, **not** databases, credentials, signing keys, response keys, identity-provider settings or model credentials. Never commit secrets; use environment variables or a suitable secret store. The following environment variable names use .NET's `__` configuration separator:
+
+| Environment variable | Purpose |
+| --- | --- |
+| `ConnectionStrings__ExecutionGraph` | API SQL Server connection for graph, audit, queue, responses and Orleans. Migrations are explicit, not automatic. |
+| `AEGIS_SQLSERVER_CONNECTION_STRING` | General SQL graph/audit integration tests. |
+| `AEGIS_GOAL_TEST_SQLSERVER_CONNECTION_STRING` | Goal-work SQL integration tests. Use an **isolated disposable test database**: tests create schema objects and triggers and modify queue rows. Do not point at shared or production data. |
+| `AEGIS_OUTBOX_TEST_SQLSERVER_CONNECTION_STRING` | Graph outbox claim/fencing integration tests. Use an **isolated disposable test database**; tests apply migrations and modify lease rows. |
+| `AEGIS_GOAL_E2E_TEST_SQLSERVER_CONNECTION_STRING` | SQL-backed goal end-to-end tests. Use a fresh **isolated disposable test database** named `AegisGoalE2E_<32 lowercase hex digits>`; tests apply migrations, update lease rows and create a temporary audit trigger. |
+| `Aegis__Authentication__Authority`, `Aegis__Authentication__Audience` | OIDC authority and audience for JWT validation; absent configuration fails closed. Optional `Aegis__Authentication__TenantClaim` and `Aegis__Authentication__SubjectClaim` default to `tenant_id` and `sub`. Tenant must be a non-empty GUID. |
+| `Aegis__Authorization__Grants__0__TenantId`, `Aegis__Authorization__Grants__0__SubjectId`, `Aegis__Authorization__Grants__0__MaximumAgentDelegationDepth` | First configured tenant/subject grant and delegation depth. Further entries use increasing indexes. |
+| `Aegis__Authorization__Grants__0__Permissions__0__Action`, `Aegis__Authorization__Grants__0__Permissions__0__ResourceKind`, `Aegis__Authorization__Grants__0__Permissions__0__ResourceId` | First exact permission of that grant; subsequent permissions use increasing indexes. There is no default allow. `execution.manage` / `ExecutionEntity` / `goal.submit` permits submission when policy and identity also match; other operations need their own grants. |
+| `Aegis__GoalSubmission__Enabled` | Opt-in mapping of goal submission and response routes. Leave unset/false for a safe default: the worker is blocked, so submitted work will not be processed by this host. |
+| `Aegis__GoalResponses__KeyId`, `Aegis__GoalResponses__Key` | Active response key identifier and base64-encoded 256-bit AES key, required when goal routes are enabled. Encryption uses this key. |
+| `Aegis__GoalResponses__PreviousKeys__0__KeyId`, `Aegis__GoalResponses__PreviousKeys__0__Key` | Optional indexed previous key identifier and base64-encoded 256-bit AES key, used only to decrypt existing responses. Add further retained keys at indexes `1`, `2`, and so on. Key IDs must be unique across active and previous keys. |
+| `Aegis__AgentSessions__KeyId`, `Aegis__AgentSessions__Key` | Active agent-session key identifier and base64-encoded 256-bit AES key. Required by the Orleans conversation grain whenever it reads or writes agent-session state. |
+| `Aegis__AgentSessions__PreviousKeys__0__KeyId`, `Aegis__AgentSessions__PreviousKeys__0__Key` | Optional indexed retained agent-session key, used only to decrypt existing envelopes after rotation. Key IDs must be unique across active and previous keys. Retain old keys while any stored snapshots use them. |
+| `Aegis__ConversationHistory__KeyId`, `Aegis__ConversationHistory__Key` | Active shared conversation-history key identifier and base64-encoded 256-bit AES key. Configuring this section together with `ConnectionStrings__ExecutionGraph` enables provider-neutral history for role-routed executions; a present section with a missing or invalid key fails at startup. Use a key separate from the agent-session and response keys. |
+| `Aegis__ConversationHistory__PreviousKeys__0__KeyId`, `Aegis__ConversationHistory__PreviousKeys__0__Key` | Optional indexed retained conversation-history key, used only to decrypt existing turns after rotation. Retain it while any retained turn uses it. |
+| `Aegis__GraphOutbox__Enabled` | Opt-in polling worker. Requires a registered `IGraphOutboxSink`, SQL connection, and explicit tenant IDs. Disabled by default. |
+| `Aegis__GraphOutbox__TenantIds__0` | First tenant GUID the outbox worker may poll; further tenant IDs use increasing indexes. Only configured tenants are queried. |
+| `Aegis__GraphOutbox__WorkerId`, `Aegis__GraphOutbox__LeaseSeconds`, `Aegis__GraphOutbox__RetryDelaySeconds`, `Aegis__GraphOutbox__PollIntervalSeconds` | Optional worker identity, bounded SQL lease, retry delay and idle polling interval. The sink must durably deduplicate by `OutboxId`; delivery is at least once. |
+| `Aegis__Internal__ScopeTicketSigningKey` | Base64-encoded shared signing key of at least 256 bits; required when goal routes are enabled and must be shared by participating Orleans silos. |
+| `Aegis__ModelProvider__Endpoint`, `Aegis__ModelProvider__ApiKey`, `Aegis__ModelProvider__ModelIds__0` | Legacy single OpenAI-compatible endpoint, secret and first advertised model ID; further model IDs use increasing indexes. HTTPS is required except loopback HTTP for development. Optional `Aegis__ModelProvider__ProviderId`, `Aegis__ModelProvider__TimeoutSeconds`, `Aegis__ModelProvider__AuthMode` (`Bearer` default, `ApiKeyHeader`, or loopback-only `None`) and `Aegis__ModelProvider__ApiVersion` configure the adapter. Cannot be combined with `Aegis__ModelRoster`. |
+| `Aegis__ModelRoster__Roles__0__Name`, `Aegis__ModelRoster__Roles__0__Priority__0` | First role name (lowercase identifier) and its highest-priority route `providerId/modelId`; further roles and routes use increasing indexes. |
+| `Aegis__ModelRoster__Providers__0__Id`, `__Kind`, `__Endpoint`, `__AuthMode`, `__CredentialReference`, `__ApiVersion`, `__TimeoutSeconds` | First roster provider. `Kind` is `Local` (loopback only) or `Foundry` (HTTPS only). `AuthMode` is `Bearer`, `ApiKeyHeader` or `None` (not permitted for Foundry). `CredentialReference` names another configuration key holding the secret. |
+| `Aegis__ModelRoster__Providers__0__Models__0__Id`, `__Roles__0`, `__Description`, `__MaximumDataClassification`, `__HistoryBudgetCharacters`, `__Cost__Amount`, `__CostCap__Amount` (with `__Currency`, `__Unit`) | First model of that provider, its roles, description, classification ceiling (missing means `Public`), shared-history allowance in characters (default 16,384; `0` sends no prior turns) and optional operator-supplied facts: `Family`, `ContextWindowTokens`, `LatencyMilliseconds`, `ReasoningQuality`, `SupportsTools`, `CodeGenerationQuality`, `EvidenceSource`, `EvidenceObservedAt`. |
+| The key named by each `CredentialReference`, for example `Aegis__ModelSecrets__Foundry` | The provider credential. Supply it only through an environment variable or a configured secret store; it must resolve at startup when the provider authenticates. |
+| `Aegis__GoalWorker__Enabled`, `Aegis__GoalWorker__ModelId`, `Aegis__GoalWorker__Instructions` | Worker configuration exists for future use; **do not enable** while the explicit host gate remains. |
+| `Orleans__ClusterId`, `Orleans__ServiceId` | Optional Orleans deployment identifiers. |
+
+The permission examples describe configuration structure, not an instruction to grant broad access. For the worker test's specific grants see `Aegis.IntegrationTests\OrleansRuntimeTests.cs`; response retrieval also needs an explicit `data.access` / `ExecutionEntity` / `goal.response` grant. Configuration-based grants and static policy are a foundation, not a production policy-management system.
+
+## Model roster and role routing
+
+`Aegis:ModelRoster` (`Aegis.Providers\ModelRoster.cs`) declares named providers, their models, operator-defined roles and an explicit priority per role. When it exists, `Program.cs` calls `AddAegisModelRoster`, which validates it and registers one adapter per provider, the capability catalogue, `IModelAuthorisation`, `RoleModelRouter` and `RoleRoutedModelExecutor`. Local and Foundry use named HTTP clients `Aegis.ModelRoster.<providerId>`; Bedrock uses a regional AWS SDK client. With no roster, behaviour is unchanged and the legacy `Aegis:ModelProvider` section still registers a single adapter. Configuring both fails at startup; to migrate, move the legacy provider into the roster as a provider entry with a `CredentialReference` and delete the legacy section. The goal worker still reads `Aegis:GoalWorker:ModelId` and the legacy provider ID; it does not use role routing yet, and its host gate is unchanged.
+
+Example shape (placeholder values only; put secrets in environment variables or a secret store, never in committed files):
+
+```json
+{
+  "Aegis": {
+    "ModelRoster": {
+      "Roles": [
+        { "Name": "planning", "Priority": [ "laptop/<local-model-id>", "foundry/<deployment-or-model-id>", "bedrock-eu/<converse-model-or-inference-profile-id>" ] },
+        { "Name": "code", "Priority": [ "foundry/<deployment-or-model-id>", "laptop/<local-model-id>" ] }
+      ],
+      "Providers": [
+        {
+          "Id": "laptop", "Kind": "Local", "AuthMode": "None",
+          "Endpoint": "http://127.0.0.1:<port>/v1/chat/completions",
+          "Models": [
+            { "Id": "<local-model-id>", "Roles": [ "planning", "code" ],
+              "Description": "<short description>", "MaximumDataClassification": "Confidential",
+              "HistoryBudgetCharacters": 32768 }
+          ]
+        },
+        {
+          "Id": "foundry", "Kind": "Foundry", "AuthMode": "ApiKeyHeader",
+          "Endpoint": "https://<resource>.openai.azure.com/openai/deployments/<deployment>/chat/completions",
+          "ApiVersion": "<api-version>",
+          "CredentialReference": "Aegis:ModelSecrets:Foundry",
+          "Models": [
+            { "Id": "<deployment-or-model-id>", "Roles": [ "planning", "code" ],
+              "MaximumDataClassification": "Internal",
+              "CostCap": { "Amount": 0, "Currency": "<ISO>", "Unit": "<pricing unit>" } }
+          ]
+        },
+        {
+          "Id": "bedrock-eu", "Kind": "Bedrock",
+          "Region": "eu-west-2", "MaxOutputTokens": 1024, "TimeoutSeconds": 90,
+          "Models": [
+            { "Id": "<converse-model-or-inference-profile-id>", "Roles": [ "planning" ],
+              "MaximumDataClassification": "Public" }
+          ]
+        }
+      ]
+    }
+  }
+}
+```
+
+The credential is then supplied as `Aegis__ModelSecrets__Foundry`. For Foundry's OpenAI v1 endpoint (`.../openai/v1/chat/completions`) omit `ApiVersion`; the model ID is sent in the request body.
+
+Validation (startup, fail closed): 1-32 providers with unique IDs; 1-64 roles with unique lowercase names; at most 256 models and 32 routes per role; unique `providerId/modelId`; every model declares at least one known role, every role priority entry names a roster model that declares the role, and every model declaring a role appears in that role's priority list; enum values are names, not numbers. Local and Foundry endpoints have no user information, query or fragment; `Local` must be loopback, `Foundry` must be HTTPS and authenticated. Authenticated Local/Foundry providers require a resolvable `CredentialReference` configuration key (`None` forbids one). Inline secrets, including AWS access key and session token fields, are rejected. A secret placed under a *referenced* key in a committed file cannot be detected: do not do it.
+
+Bedrock requires an AWS SDK-known `Region` and `MaxOutputTokens` from 1 to 16,384 (use a value within the selected model's own limit). Set the exact Converse-compatible model ID or inference profile ID/ARN in `Models[].Id`. The source region must support Bedrock Runtime and be able to invoke that model or profile; some models require an inference profile instead of a base model ID. Confirm permitted destination regions and data residency before using a cross-region profile. This text-only adapter requires a model that supports system text and does not support tools, streaming or managed prompt ARNs. `TimeoutSeconds` defaults to 90.
+
+Bedrock uses the AWS SDK for .NET default credential chain. Prefer a workload IAM role in production and a short-lived AWS profile or IAM Identity Center (SSO) session for local use. Do not set `Endpoint`, `AuthMode`, `CredentialReference` or `ApiVersion` for Bedrock, or put AWS keys in Aegis configuration. Grant only `bedrock:InvokeModel` for non-streaming Converse, scoped to approved model resource ARNs. For inference profiles, allow the profile ARN and the backing foundation-model ARNs in every permitted destination region, subject to the relevant IAM policy and service control policies. `bedrock:InvokeModelWithResponseStream` is not needed. See [AWS Converse permissions](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html).
+
+Routing order semantics: candidates are the role's priority list in order. Each is checked, in this order, for data classification, provider registration, model advertisement, cost cap, `RoutingPolicy` hard constraints (minimum context window, maximum latency, tool support, maximum cost; unknown values fail) and Aegis model authorisation of `providerId/modelId`. Eligible routes keep their priority order; the first is selected and the remainder are the only permitted fallbacks. Because priority is a strict total order, the policy's `RankingOrder` is not used for role routes; use `IModelRouter` for criterion ranking. The `ModelRoleRoutingSelection` audit event records the role, effective classification, policy ID, outcome, reason (`Selected`, `NoEligibleRoute` or `UnknownRole`), counts, each candidate as `position:providerId/modelId:outcome` and the selected route and position. It never records prompts, context or credentials; append failure prevents returning a selection.
+
+Classification rule: a route may receive a request only when the request classification is at or below the model's `MaximumDataClassification` (`Public` < `Internal` < `Confidential` < `Restricted`, the existing `Aegis.DataContext.DataClassification`). A model without a configured ceiling is `Public`; `Unknown` is invalid as a ceiling and, as a request classification, is treated as `Restricted`. When the invocation requests projected data context, the executor raises the request classification to at least the execution scope's `MaximumDataClassification`.
+
+Cost cap: an operator ceiling on the model's quoted unit price, not a spend budget. A capped route is eligible only when it also has an operator-supplied `Cost` quote in the same currency and unit at or below the cap.
+
+Fallback semantics (`RoleRoutedModelExecutor`): it moves to the next eligible route only when `ProviderFailureClassifier` classifies the failure as `NotDelivered`: a `Rejected` provider outcome with `ProviderUnreachable` (name resolution failure, or connection refused/host or network unreachable before any request was sent) or `ProviderAuthenticationRejected` (explicit HTTP 401/403; the request reached the endpoint, which was already permitted to receive that classification, but refused it), or an Aegis `AuthorisationDeniedException` before dispatch. Everything else is `Uncertain` and is rethrown without trying another route: timeouts, resets, TLS/proxy errors, truncated responses, 5xx or other non-success statuses, other `Rejected` codes (for example `DuplicateOperation`), audit failures and cancellation. Each failed attempt writes a `ModelRouteFallback` audit event (`FallbackToNextRoute`, `FallbackRefused` or `NoFurtherRoute`) with the logical operation ID, the attempt's operation ID, role, positions, provider/model, failure class and error code. The first attempt uses the caller's operation ID; later attempts use a deterministic derived ID. The ledger does not re-execute a rejected route on replay because a later route may already have run. Provider registration is append-only, so routes registered at selection remain registered at execution.
+
+Bedrock SDK failures do not extend the fallback allow-list: network faults, timeouts, access errors, throttling, validation errors and 5xx responses are uncertain, as this adapter does not treat them as proof that no model ran. SDK retries and redirects are disabled for inference. Converse returns text, input/output token counts and an allow-listed stop reason; `max_tokens` denotes potentially truncated text, while filtering or an unsupported tool stop is a failure, not empty output or a fallback. Aegis does not log prompts, outputs, credentials or raw SDK errors. AWS-side model invocation logging is a separate account setting.
+
+Limits and follow-ups: no live endpoint has been called; Entra ID (managed identity/token) authentication for Foundry, per-request spend budgets, health probing and circuit breaking remain unimplemented.
+
+### Shared conversation history
+
+Enablement: when both `ConnectionStrings:ExecutionGraph` (Orleans) and the `Aegis:ConversationHistory` key section are configured, `Program.cs` validates the keys at startup and registers `GrainConversationHistoryStore`. `RoleRoutedModelExecutor` then shares one provider-neutral history per tenant and conversation across every roster route: local OpenAI-compatible, Foundry and Bedrock. Prior turns may come from any provider or model. Without either setting, role-routed executions remain single-turn exactly as before.
+
+Storage: `ConversationHistoryGrain` (`Aegis.Orleans\ConversationHistoryGrain.cs`) is keyed by tenant and conversation through `RuntimeGrainKey`. It persists as the `conversationHistory` state in the existing `AegisRuntime` Orleans grain storage, so no SQL migration is needed. The first recorded exchange binds the conversation to its execution; another execution or tenant is rejected. Each turn records role, text, classification, provider and model, the logical and successful-attempt operation IDs, its sequence and a UTC timestamp.
+
+Every read and write goes through `IRuntimeOperationAuthorizer` for the `Conversation` entity. Tenant and execution are taken from the trusted execution scope, never from headers. A host that uses `GovernedRuntimeOperationAuthorizer` must put the current execution scope ticket in the Orleans `RequestContext` before calling the executor, as `GoalWorkDispatcher` does for its grains.
+
+Encryption:
+- Each turn's text is encrypted separately with the shared AES-GCM key ring in an `AEGIS-CONVERSATION-HISTORY-V1:` envelope.
+- Metadata is stored in clear but authenticated as associated data. This binds tenant, conversation, execution, turn ID, sequence, role, classification, provider, model, operation IDs and timestamp.
+- Moving a turn to another conversation or execution, reordering it, changing its role or lowering its classification makes the whole load fail closed. No partial history is sent.
+- Rotation works as for agent sessions. Configure a new active key and move the old one to `PreviousKeys`, which only decrypt. Existing turns are not re-encrypted, so retain each previous key until every turn written with it has been evicted.
+- Audit and logs carry only hashes, counts, versions, classifications and identifiers, never turn text.
+
+Classification (fail closed):
+- The executor loads history once, before route selection. It raises the routing classification to the highest of:
+  - the request classification;
+  - the scope ceiling, when context is requested;
+  - the conversation's stored high-water mark;
+  - every retained turn.
+- An unknown or missing history classification is `Restricted`.
+- The high-water mark never decreases and covers turns that were evicted or would be trimmed. Once a conversation has held `Confidential` content, routes below `Confidential` are skipped for the rest of that conversation, even if their allowance would send none of it.
+- History is never filtered or redacted per model.
+- The user turn is recorded at the request classification. The assistant turn is recorded at the effective routing classification, because the answer may draw on history and projected context.
+
+Allowance: `HistoryBudgetCharacters`, set per roster model, is the maximum number of UTF-16 characters of prior turn text sent to that model.
+- The unit is characters, not tokens, because Aegis has no tokeniser for every provider. Choose a value that leaves room within the model's context window.
+- The default is 16,384, the permitted range is 0-1,048,576, and `0` sends no prior turns.
+- The allowance excludes instructions, the current input, Data Context and the notice.
+- After route selection, each attempted route receives the most recent whole exchanges (a user turn and its answer) that fit. The oldest are dropped first and a turn is never split. Selection stops at the first exchange that does not fit, so older exchanges are never skipped into the gap.
+- Whenever earlier turns are left out, by the allowance or by retention, the adapter adds a fixed omission notice to the system instructions.
+
+Native mapping:
+- **OpenAI-compatible (local and Foundry):** a system message, then alternating `user`/`assistant` messages. Consecutive same-role turns are joined with a blank line, and a trailing user turn is merged into the current user message.
+- **Bedrock Converse:** system blocks (the instructions, then any notice), then messages that strictly alternate and begin with `user`. Consecutive same-role turns become separate text blocks of one message, and trailing user history becomes the first blocks of the current user message.
+- Data Context metadata is attached only to the current user message, marked untrusted as before, and is never stored in history.
+
+Recording:
+- The user (input) and assistant (output) turns are appended once, only after the final route returns `Completed`, with the selected provider/model and the successful attempt's operation ID.
+- Fallback attempts reuse the one loaded history and record nothing.
+- After an uncertain, failed or cancelled outcome, or when no route is eligible, **neither** turn is recorded. Absence from history is not evidence that the provider did not run.
+- The append is idempotent on the logical operation ID: identical content returns `AlreadyRecorded` and different content returns `OperationConflict`.
+- The append is also guarded by the loaded version: a concurrent append returns `VersionConflict`.
+- A conflict or store failure does not discard the completed response. It is returned in `RoleRoutedExecutionResult.History.AppendOutcome` and audited, and that exchange is simply absent from history. The executor does not retry the append.
+
+Retention: the grain keeps at most 1,000 turns and 8,388,608 characters per conversation and evicts the oldest whole exchanges; the newest is always kept. Evicted turns are reported and count as omitted. The operation ledger keeps the last 4,096 operation IDs; older retries are still stopped by the version guard.
+
+Audit events:
+- `ConversationHistoryLoaded` records the version, retained and evicted counts, and the history, request and effective classifications.
+- `ProviderExecution` gains `historyTurnCount`, `historyOmittedTurnCount` and `historySha256`; included history also contributes to its input hash, which is unchanged when no history is sent.
+- `ConversationHistoryAppendOutcome` records the executor's result, with the exchange SHA-256 when known.
+- The grain's own `ConversationHistoryAppend` records `Started`, `Completed` and `Failed`.
+
+Limits:
+- Agent Framework session state (`ConversationGrain`, `Aegis:AgentSessions`) remains separate compatibility storage. It is not imported into, migrated to or derived from the neutral history.
+- There is no summarisation.
+- The goal worker is not wired to role routing or history, and its host gate is unchanged.
+- A conversation is bound to one execution.
+- There is no age-based retention or erasure tooling.
+- Character allowances only approximate token limits.
+
+## Build, migrations and validation
+
+Install a compatible .NET 11 SDK and access the repository on the new computer. From the repository root:
+
+```powershell
+git fetch origin
+git switch shirazadam-dotnet-11-solution-scaffold
+dotnet test Aegis.sln
+```
+
+SQL-specific tests skip when their connection environment variables are unset. For full SQL validation, create four fresh, uniquely named disposable databases and set the four SQL test variables above in the test process only. Do not reuse a database across groups: the workers claim from the whole queue. The test identity needs permissions to apply migrations and create temporary triggers. After restore, run `dotnet test Aegis.sln --no-restore -m:1`; afterwards, drop only the databases created for that run. To run just the SQL end-to-end cases, add `--filter FullyQualifiedName~SqlServerGoalEndToEndTests`. Do not set the process-restart helper environment variables manually; their parent tests manage those themselves.
+
+For an explicitly selected SQL database, set `ConnectionStrings__ExecutionGraph` securely, then apply migrations `001`-`011`:
+
+```powershell
+dotnet run --project Aegis.Api\Aegis.Api.csproj -- --migrate-execution-graph
+```
+
+The SQL scripts require SQL Server 2016 or later. Migration and runtime identities have different permissions; see the README's SQL operations section. Back up and restore the whole database consistently, including graph, audit, outbox, queue, response, Orleans and migration-history tables, and separately protect the encryption keys. Restore and recovery procedures themselves must be tested. SQL row-level security, automated closure repair, retention and migration rollback tooling are not implemented.
+
+On 17 December 2026, the full suite ran against three fresh disposable databases on SQL Server 2025 Developer Edition (17.0.1165.4): **76 unit, 38 integration and 3 architecture tests passed**, including all 15 SQL integration cases. Two process-restart helper cases were skipped as standalone tests; their parent tests invoked them. This verifies the tested migrations, storage, leases and recovery scenarios, not a SQL-backed end-to-end goal execution, real broker delivery, live OIDC or a live model provider.
+
+After adding the goal end-to-end suite, `dotnet test Aegis.sln --no-restore -m:1` passed **76 unit, 52 integration and 3 architecture tests** against four fresh disposable databases on the same SQL Server version. This includes all four new end-to-end cases. The same two standalone helpers were skipped.
+
+After adding the model roster and role routing, the same serial command passed **119 unit, 55 integration and 3 architecture tests** against four fresh disposable databases on the same SQL Server version (the same two standalone helpers skipped). The new tests use in-process HTTP handlers only; no live model endpoint or credential was used.
+
+After adding shared conversation history (API 1.0.5), the same serial command passed **161 unit, 65 integration and 3 architecture tests** against four fresh disposable databases on SQL Server 2025 Developer Edition (17.0.1165.4), with the same two standalone helpers skipped. The history tests use fake stores, in-process HTTP and Bedrock SDK handlers and an in-process Orleans test cluster only; no live model, AWS or Azure endpoint was called.
+
+For provider recovery (API 1.0.6), `dotnet test Aegis.sln --no-restore -m:1` passed **174 unit, 72 integration and 3 architecture tests** with no failures. The same two standalone restart helpers were skipped. All four SQL groups used separate new databases on SQL Server 17.0.1165.4, removed after the run. The new cases exercise concurrent claims, expired tokens, legacy audit evidence, clear rejection, unsupported and mismatched retrieval, simulated interruption during dispatch and before goal completion, and provider, model and agent terminal audit failures. Providers were local fakes or in-process HTTP handlers only.
+
+## Continue in priority order
+
+1. Keep all four SQL integration groups running against isolated disposable SQL Server databases as changes land. Leave the production worker gate in place; passing controlled end-to-end tests does not establish production readiness.
+2. Before enabling production dispatch, exercise abrupt termination and multi-silo recovery and validate any actual adapter's scoped retrieval, retention window and idempotency guarantees. The controlled suite does not establish external provider idempotency.
+3. Delegated Data Context authorisation uses explicitly narrowed scopes and has local coverage for field exclusion, provenance, cross-tenant/subject denial and audit failure. The goal worker does not request context; keep broader ambient/root-scope authorisation prohibited.
+4. Validate configured OIDC against an appropriate issuer and the OpenAI-compatible adapter against an authorised live endpoint only when credentials and permissions are available. Confirm logging/redaction and adverse outcomes without committing secrets or inventing model capability facts.
+5. Address production gaps incrementally: operator resolution and retention for parked operations, response-key retirement/lifecycle automation and historical conversation-state migration, a configured and verified graph outbox sink/worker and retention, operational monitoring/restore, durable Data Context catalogue/connectors, and governed MCP transport and graph provenance. Preserve abstraction boundaries and add focused tests as each feature is actually implemented.
+6. Model providers: add Entra ID authentication for Foundry, then wire role routing into the goal worker only once its gate is lifted.

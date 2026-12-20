@@ -1,8 +1,9 @@
 using Aegis.DataContext;
+using Aegis.Governance;
 
 namespace Aegis.DataDiscovery;
 
-public sealed class MetadataDataContextProvider : IDataContextProvider
+public sealed class MetadataDataContextProvider : IExecutionScopedDataContextProvider
 {
     private readonly IDataCatalogue _catalogue;
     private readonly IDataAccessAuthoriser _authoriser;
@@ -13,18 +14,43 @@ public sealed class MetadataDataContextProvider : IDataContextProvider
         _authoriser = authoriser ?? throw new ArgumentNullException(nameof(authoriser));
     }
 
-    public async ValueTask<DataContextDocument> CreateContextAsync(
+    public ValueTask<DataContextDocument> CreateContextAsync(
         DataContextRequest request,
+        CancellationToken cancellationToken = default) =>
+        CreateContextCoreAsync(request, authorizationScope: null, cancellationToken);
+
+    public ValueTask<DataContextDocument> CreateContextAsync(
+        DataContextRequest request,
+        ExecutionScope scope,
         CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(scope);
+        if (!scope.IsAuthenticated ||
+            scope.TenantId != request.Scope.TenantId ||
+            !StringComparer.Ordinal.Equals(scope.SubjectId, request.Scope.SubjectId))
+        {
+            throw new InvalidOperationException(
+                "An authenticated execution scope matching the data request tenant and subject is required.");
+        }
+
+        return CreateContextCoreAsync(request, scope, cancellationToken);
+    }
+
+    private async ValueTask<DataContextDocument> CreateContextCoreAsync(
+        DataContextRequest request,
+        ExecutionScope? authorizationScope,
+        CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
         cancellationToken.ThrowIfCancellationRequested();
 
-        var assetDecision = await _authoriser.AuthoriseAsync(
+        var assetDecision = await AuthoriseAsync(
             new DataAuthorisationRequest(
                 request.Scope,
                 DataAccessOperation.GenerateContext,
                 assetIds: request.AssetIds),
+            authorizationScope,
             cancellationToken);
         DataDiscoveryService.EnsureMatchingDecision(
             assetDecision,
@@ -82,12 +108,13 @@ public sealed class MetadataDataContextProvider : IDataContextProvider
             .ToArray();
         var fieldDecision = fieldReferences.Length == 0
             ? assetDecision
-            : await _authoriser.AuthoriseAsync(
+            : await AuthoriseAsync(
                 new DataAuthorisationRequest(
                     request.Scope,
                     DataAccessOperation.GenerateContext,
                     assetIds: assetsById.Keys,
                     fields: fieldReferences),
+                authorizationScope,
                 cancellationToken);
         DataDiscoveryService.EnsureMatchingDecision(
             fieldDecision,
@@ -188,6 +215,25 @@ public sealed class MetadataDataContextProvider : IDataContextProvider
             issues,
             DateTimeOffset.UtcNow,
             isComplete);
+    }
+
+    private ValueTask<DataAuthorisationDecision> AuthoriseAsync(
+        DataAuthorisationRequest request,
+        ExecutionScope? authorizationScope,
+        CancellationToken cancellationToken)
+    {
+        if (authorizationScope is null)
+        {
+            return _authoriser.AuthoriseAsync(request, cancellationToken);
+        }
+
+        if (_authoriser is not IExecutionScopedDataAccessAuthoriser scopedAuthoriser)
+        {
+            throw new InvalidOperationException(
+                "An execution-scoped data authoriser is required for delegated context requests.");
+        }
+
+        return scopedAuthoriser.AuthoriseAsync(request, authorizationScope, cancellationToken);
     }
 
     private static bool IsClassificationAllowed(

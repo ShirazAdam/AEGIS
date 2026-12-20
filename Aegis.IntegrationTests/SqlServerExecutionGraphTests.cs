@@ -118,7 +118,7 @@ public sealed class SqlServerExecutionGraphTests
             BEGIN
                 SET NOCOUNT ON;
                 IF EXISTS (SELECT 1 FROM inserted WHERE EventId = '{decisionId:D}')
-                    ;THROW 51020, 'Injected audit insert failure.', 1;
+                    THROW 51020, 'Injected audit insert failure.', 1;
             END;
             """;
 

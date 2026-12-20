@@ -3,7 +3,7 @@ using Aegis.Audit;
 
 namespace Aegis.Governance;
 
-public sealed class GovernanceDataAuthorisation : IDataAuthorisation
+public sealed class GovernanceDataAuthorisation : IDataAuthorisation, IExecutionScopedDataAccessAuthoriser
 {
     private readonly ICurrentExecutionScopeAccessor _executionScopeAccessor;
     private readonly IAuthorisationService _authorisationService;
@@ -44,6 +44,33 @@ public sealed class GovernanceDataAuthorisation : IDataAuthorisation
             ? currentScope
             : ExecutionScope.Denied(request.Scope.TenantId, request.Scope.SubjectId);
 
+        return await AuthoriseCoreAsync(request, scope, cancellationToken);
+    }
+
+    public async ValueTask<DataAuthorisationDecision> AuthoriseAsync(
+        DataAuthorisationRequest request,
+        ExecutionScope scope,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(scope);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (!scope.IsAuthenticated ||
+            scope.TenantId != request.Scope.TenantId ||
+            !StringComparer.Ordinal.Equals(scope.SubjectId, request.Scope.SubjectId))
+        {
+            throw new InvalidOperationException(
+                "An authenticated execution scope matching the data request tenant and subject is required.");
+        }
+
+        return await AuthoriseCoreAsync(request, scope, cancellationToken);
+    }
+
+    private async ValueTask<DataAuthorisationDecision> AuthoriseCoreAsync(
+        DataAuthorisationRequest request,
+        ExecutionScope scope,
+        CancellationToken cancellationToken)
+    {
         var allowedSources = new HashSet<DataSourceReference>();
         var allowedAssetIds = new HashSet<Guid>();
         var allowedFields = new HashSet<DataFieldReference>();

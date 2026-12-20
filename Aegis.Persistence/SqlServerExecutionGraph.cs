@@ -234,7 +234,7 @@ public sealed class SqlServerExecutionGraph : IExecutionGraph
         return Array.AsReadOnly(relationships.ToArray());
     }
 
-    private static async Task AcquireTenantWriteLockAsync(
+    internal static async Task AcquireTenantWriteLockAsync(
         SqlConnection connection,
         SqlTransaction transaction,
         Guid tenantId,
@@ -327,7 +327,7 @@ public sealed class SqlServerExecutionGraph : IExecutionGraph
         return Convert.ToBoolean(await command.ExecuteScalarAsync(cancellationToken));
     }
 
-    private static async Task InsertDependencyClosureAsync(
+    internal static async Task InsertDependencyClosureAsync(
         SqlConnection connection,
         SqlTransaction transaction,
         ExecutionRelationship relationship,
@@ -396,7 +396,7 @@ public sealed class SqlServerExecutionGraph : IExecutionGraph
         }
     }
 
-    private static async Task InsertAuditAndOutboxAsync(
+    internal static async Task InsertAuditAndOutboxAsync(
         SqlConnection connection,
         SqlTransaction transaction,
         Guid tenantId,
