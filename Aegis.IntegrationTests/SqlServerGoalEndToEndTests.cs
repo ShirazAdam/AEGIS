@@ -60,6 +60,33 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
     public Task DisposeAsync() => Task.CompletedTask;
 
     [GoalEndToEndSqlFact]
+    public async Task ProviderOperatorRoutesRequireExactGrantsAndUseTheAuthenticatedTenant()
+    {
+        var key = new ProviderOperationKey(_tenant, Guid.NewGuid(), Guid.NewGuid());
+        var digest = new string('A', 64);
+        var ledger = new SqlServerProviderExecutionLedger(_connectionString);
+        var claim = Assert.IsType<ProviderExecutionClaim>(await ledger.ClaimAsync(key, digest, false, null));
+        Assert.True(await ledger.MarkStartedAsync(claim));
+        Assert.True(await ledger.FinishAsync(claim, ProviderExecutionOutcome.Uncertain, null));
+        var transport = new ModelTransport();
+        await using var host = CreateHost(transport, providerOperations: true);
+        using var owner = CreateClient(host, _tenant, Subject);
+        using var denied = CreateClient(host, _tenant, OtherSubject);
+        using var anonymous = host.CreateClient();
+        var path = $"/api/operator/provider/{key.ExecutionId:D}/{key.OperationId:D}";
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync(path)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await denied.GetAsync(path)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await owner.GetAsync(path)).StatusCode);
+        var resolution = new ResolveProviderOperationRequest("Abandoned", digest);
+        Assert.Equal(HttpStatusCode.Forbidden, (await denied.PostAsJsonAsync(path + "/resolution", resolution)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await owner.PostAsJsonAsync(path + "/resolution", resolution)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await owner.GetAsync($"/api/operator/provider/{Guid.NewGuid():D}/{key.OperationId:D}")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await owner.PostAsJsonAsync("/api/operator/provider/retention",
+            new ProviderRetentionRequest(30, 1))).StatusCode);
+        Assert.Empty(transport.Requests);
+    }
+
+    [GoalEndToEndSqlFact]
     public async Task SubmitsDispatchesAndRetrievesEncryptedResponsesAcrossKeyRotation()
     {
         var oldTransport = new ModelTransport();
@@ -417,7 +444,8 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
 
     private SqlServerGoalWorkStore Store => new(_connectionString);
 
-    private GoalHost CreateHost(ModelTransport transport, bool rotate = false, IExecutionProvider? provider = null)
+    private GoalHost CreateHost(ModelTransport transport, bool rotate = false, IExecutionProvider? provider = null,
+        bool providerOperations = false)
     {
         var values = new Dictionary<string, string?>
         {
@@ -425,6 +453,8 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
             ["Aegis:GoalSubmission:Enabled"] = "true",
             ["Aegis:GoalWorker:Enabled"] = "false",
             ["Aegis:GraphOutbox:Enabled"] = "false",
+            ["Aegis:ProviderOperations:Enabled"] = providerOperations.ToString(),
+            ["Aegis:ProviderOperations:RetentionEnabled"] = providerOperations.ToString(),
             ["Aegis:Authentication:Authority"] = "",
             ["Aegis:Authentication:Audience"] = "",
             ["Aegis:Authentication:TenantClaim"] = "tenant_id",
@@ -453,7 +483,10 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
             (GovernanceActions.AccessData, "ExecutionEntity", "goal.read"),
             (GovernanceActions.InvokeAgent, "Agent", "goal-worker"),
             (GovernanceActions.InvokeTool, "Tool", "goal.metrics"),
-            (GovernanceActions.SelectModel, "Model", $"{Provider}/{Model}")
+            (GovernanceActions.SelectModel, "Model", $"{Provider}/{Model}"),
+            ("operations.admin", "ExecutionEntity", "provider.inspect"),
+            ("operations.admin", "ExecutionEntity", "provider.resolve"),
+            ("operations.admin", "ExecutionEntity", "provider.retention")
         };
         var identities = new[] { (_tenant, Subject), (_tenant, OtherSubject), (_otherTenant, Subject) };
         for (var index = 0; index < identities.Length; index++)

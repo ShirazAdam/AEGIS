@@ -47,6 +47,11 @@ public sealed class SqlServerProviderExecutionLedger(string connectionString) : 
             FROM dbo.ProviderExecutions WITH (UPDLOCK, HOLDLOCK)
             WHERE TenantId = @TenantId AND ExecutionId = @ExecutionId AND OperationId = @OperationId;
 
+            IF EXISTS (
+                SELECT 1 FROM dbo.ProviderOperationSeals
+                WHERE TenantId = @TenantId AND ExecutionId = @ExecutionId AND OperationId = @OperationId)
+                RETURN;
+
             DECLARE @Now datetimeoffset(7) = SYSUTCDATETIME();
             IF @Until > @Now OR @GoalUntil <= @Now RETURN;
             IF @Status = 'Dispatching'

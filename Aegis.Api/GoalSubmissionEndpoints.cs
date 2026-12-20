@@ -110,7 +110,7 @@ public static class GoalSubmissionEndpoints
             .RequireAuthorization();
     }
 
-    private static async ValueTask<ExecutionIdentity?> ResolveIdentityAsync(
+    internal static async ValueTask<ExecutionIdentity?> ResolveIdentityAsync(
         ExecutionIdentityAccessor identityAccessor,
         IAuditEventStore audit,
         string operation,

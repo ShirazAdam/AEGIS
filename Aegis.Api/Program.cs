@@ -114,6 +114,8 @@ if (!string.IsNullOrWhiteSpace(connectionString))
 {
     builder.Services.AddSingleton<IGoalWorkStore>(_ => new SqlServerGoalWorkStore(connectionString));
     builder.Services.AddSingleton<IProviderExecutionLedger>(_ => new SqlServerProviderExecutionLedger(connectionString));
+    builder.Services.AddSingleton(_ => new SqlServerProviderOperations(connectionString));
+    builder.Services.AddSingleton<OperatorAuthorisation>();
     builder.Services.AddSingleton<IGraphOutboxStore>(_ => new SqlServerGraphOutboxStore(connectionString));
     builder.Services.AddSingleton<GoalSubmissionService>();
     builder.Services.AddSingleton<GoalResponseService>();
@@ -228,6 +230,11 @@ var app = builder.Build();
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapGet("/", () => "Hello World!");
+if (!string.IsNullOrWhiteSpace(connectionString) &&
+    app.Configuration.GetValue<bool>("Aegis:ProviderOperations:Enabled"))
+{
+    app.MapProviderOperations();
+}
 if (goalSubmissionEnabled)
 {
     _ = app.Services.GetRequiredService<IGoalResponseProtector>();

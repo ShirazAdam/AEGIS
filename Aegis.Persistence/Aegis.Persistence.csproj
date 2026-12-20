@@ -12,6 +12,7 @@
     <EmbeddedResource Include="Migrations\009_GoalResponses.sql" LogicalName="Aegis.Persistence.Migrations.009_GoalResponses.sql" />
     <EmbeddedResource Include="Migrations\010_ExecutionGraphOutboxDelivery.sql" LogicalName="Aegis.Persistence.Migrations.010_ExecutionGraphOutboxDelivery.sql" />
     <EmbeddedResource Include="Migrations\011_ProviderExecutions.sql" LogicalName="Aegis.Persistence.Migrations.011_ProviderExecutions.sql" />
+    <EmbeddedResource Include="Migrations\012_ProviderOperationSeals.sql" LogicalName="Aegis.Persistence.Migrations.012_ProviderOperationSeals.sql" />
   </ItemGroup>
 
   <ItemGroup>
