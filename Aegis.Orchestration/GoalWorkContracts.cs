@@ -38,7 +38,8 @@ public sealed record GoalWorkItem(
     Guid? LeaseToken,
     DateTimeOffset? LeaseUntil,
     DateTimeOffset? DispatchStartedAt,
-    string? LastErrorCode);
+    string? LastErrorCode,
+    bool ProviderRecoveryOnly = false);
 
 public sealed record ProtectedGoalResponse(
     string KeyId,

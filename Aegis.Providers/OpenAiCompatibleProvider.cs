@@ -158,7 +158,10 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
                 break;
         }
 
-        message.Headers.TryAddWithoutValidation("Idempotency-Key", request.OperationId.ToString("D"));
+        // Operation IDs are caller-selected and can recur across tenants sharing one endpoint.
+        var operationKey = $"{request.TenantId:N}:{request.ExecutionId:N}:{request.OperationId:N}";
+        message.Headers.TryAddWithoutValidation("Idempotency-Key",
+            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(operationKey))));
         message.Content = new StringContent(
             JsonSerializer.Serialize(new
             {

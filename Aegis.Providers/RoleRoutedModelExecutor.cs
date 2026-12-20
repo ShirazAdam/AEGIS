@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Security.Cryptography;
 using Aegis.Agents;
 using Aegis.Audit;
@@ -22,11 +23,11 @@ public static class ProviderFailureClassifier
     /// Provider error codes that adapters return with <see cref="ProviderExecutionOutcome.Rejected"/> only when the
     /// request was not executed. Any other code, outcome or exception is uncertain (fail closed).
     /// </summary>
-    public static IReadOnlySet<string> NotDeliveredErrorCodes { get; } = new HashSet<string>(StringComparer.Ordinal)
+    public static IReadOnlySet<string> NotDeliveredErrorCodes { get; } = new[]
     {
         OpenAiCompatibleProvider.ProviderUnreachableErrorCode,
         OpenAiCompatibleProvider.ProviderAuthenticationRejectedErrorCode
-    };
+    }.ToFrozenSet(StringComparer.Ordinal);
 
     public static ProviderFailureClass Classify(Exception exception)
     {
@@ -70,7 +71,8 @@ public sealed class ModelRouteUnavailableException(ModelRoleSelection selection)
 /// Executes a request on the routes selected for a role. It moves to the next eligible route only when a failure is
 /// classified as <see cref="ProviderFailureClass.NotDelivered"/>; uncertain or unclassified failures are rethrown
 /// without trying another route. Each failed attempt and fallback decision is audited. Each attempt uses its own
-/// operation identifier (the first is the caller's) so that the process-local duplicate-operation guard is preserved.
+/// operation identifier (the first is the caller's). A rejected route must not be re-executed on replay:
+/// a later route may already have received the request.
 /// </summary>
 /// <remarks>
 /// When an <see cref="IConversationHistoryStore"/> is registered, the conversation's provider-neutral history is loaded
@@ -185,7 +187,7 @@ public sealed class RoleRoutedModelExecutor
                 attemptOperationId);
             try
             {
-                response = await _executionService.ExecuteAsync(
+                response = await _executionService.ExecuteAttemptAsync(
                     route.ProviderId,
                     route.ModelId,
                     agentId,
@@ -193,7 +195,8 @@ public sealed class RoleRoutedModelExecutor
                     instructions,
                     attempt,
                     window?.History ?? ProviderConversationHistory.Empty,
-                    cancellationToken);
+                    cancellationToken,
+                    routedAttempt: true);
                 break;
             }
             catch (Exception exception)

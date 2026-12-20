@@ -969,6 +969,8 @@ public sealed record ProviderExecutionEvent
     public int? HistoryTurnCount { get; }
     public int? HistoryOmittedTurnCount { get; }
     public string? HistoryHash { get; }
+    public Guid? OriginalOperationId { get; }
+    public bool ReconciliationOnly { get; }
 
     public ProviderExecutionEvent(
         string providerId,
@@ -989,7 +991,9 @@ public sealed record ProviderExecutionEvent
         string? costCurrency = null,
         int? historyTurnCount = null,
         int? historyOmittedTurnCount = null,
-        string? historyHash = null)
+        string? historyHash = null,
+        Guid? originalOperationId = null,
+        bool reconciliationOnly = false)
     {
         ProviderId = AuditEventValidation.Required(providerId, nameof(providerId), 64);
         ModelId = AuditEventValidation.Required(modelId, nameof(modelId), 191);
@@ -1048,6 +1052,8 @@ public sealed record ProviderExecutionEvent
         HistoryTurnCount = historyTurnCount;
         HistoryOmittedTurnCount = historyOmittedTurnCount;
         HistoryHash = AuditEventValidation.OptionalHash(historyHash, nameof(historyHash));
+        OriginalOperationId = originalOperationId;
+        ReconciliationOnly = reconciliationOnly;
     }
 
     public AuditEvent ToAuditEvent(
@@ -1085,7 +1091,9 @@ public sealed record ProviderExecutionEvent
                 ("costCurrency", CostCurrency),
                 ("historyTurnCount", HistoryTurnCount?.ToString(System.Globalization.CultureInfo.InvariantCulture)),
                 ("historyOmittedTurnCount", HistoryOmittedTurnCount?.ToString(System.Globalization.CultureInfo.InvariantCulture)),
-                ("historySha256", HistoryHash)));
+                ("historySha256", HistoryHash),
+                ("originalOperationId", OriginalOperationId?.ToString("D")),
+                ("reconciliationOnly", ReconciliationOnly ? "True" : null)));
 }
 
 public sealed record ValidationEvent

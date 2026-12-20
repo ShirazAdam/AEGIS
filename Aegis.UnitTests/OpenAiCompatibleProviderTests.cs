@@ -37,6 +37,30 @@ public sealed class OpenAiCompatibleProviderTests
     }
 
     [Fact]
+    public async Task IdempotencyKeyIsStableOnlyWithinTheSameTenantExecutionAndOperation()
+    {
+        var handler = new RecordingHandler(HttpStatusCode.Forbidden, "denied");
+        var provider = CreateProvider(handler);
+        var original = CreateRequest();
+        await provider.ExecuteAsync(original);
+        var key = handler.IdempotencyKey;
+        await provider.ExecuteAsync(original);
+        Assert.Equal(key, handler.IdempotencyKey);
+
+        foreach (var other in new[]
+        {
+            (Guid.NewGuid(), original.ExecutionId, original.OperationId),
+            (original.TenantId, Guid.NewGuid(), original.OperationId),
+            (original.TenantId, original.ExecutionId, Guid.NewGuid())
+        })
+        {
+            await provider.ExecuteAsync(new ProviderExecutionRequest(other.Item1, other.Item2, other.Item3,
+                original.ProviderId, original.ModelId, original.AgentId, original.AgentRole, original.Instructions, original.Input));
+            Assert.NotEqual(key, handler.IdempotencyKey);
+        }
+    }
+
+    [Fact]
     public async Task ContextMetadataIsSentInTheUserMessageNotSystemInstructions()
     {
         var handler = new RecordingHandler(HttpStatusCode.OK, """{"choices":[{"message":{"content":"answer"}}]}""");
@@ -184,6 +208,7 @@ public sealed class OpenAiCompatibleProviderTests
         public string? Scheme { get; private set; }
         public string? Credential { get; private set; }
         public string? ApiKeyHeader { get; private set; }
+        public string? IdempotencyKey { get; private set; }
         public Uri? RequestUri { get; private set; }
 
         protected override async Task<HttpResponseMessage> SendAsync(
@@ -192,6 +217,7 @@ public sealed class OpenAiCompatibleProviderTests
             Body = await request.Content!.ReadAsStringAsync(cancellationToken);
             Scheme = request.Headers.Authorization?.Scheme;
             Credential = request.Headers.Authorization?.Parameter;
+            IdempotencyKey = request.Headers.GetValues("Idempotency-Key").Single();
             ApiKeyHeader = request.Headers.TryGetValues("api-key", out var values) ? values.Single() : null;
             RequestUri = request.RequestUri;
             var response = new HttpResponseMessage(status) { Content = new StringContent(body, Encoding.UTF8, "application/json") };

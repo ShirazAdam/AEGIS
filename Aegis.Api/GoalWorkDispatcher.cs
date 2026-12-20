@@ -243,7 +243,10 @@ public sealed class GoalWorkDispatcher : BackgroundService
                 AegisAgentRole.Conversation,
                 _providerId,
                 _modelId,
-                _instructions);
+                _instructions)
+            {
+                GoalLease = new ProviderGoalLease(RequireLease(work), work.ProviderRecoveryOnly)
+            };
             var prompt = $"{goal.Name}{Environment.NewLine}{Environment.NewLine}" +
                          $"A local, governed text-metrics tool counted {metrics.WordCount} words and {metrics.CharacterCount} characters.";
             var result = await _reasoning.InvokeAsync(
@@ -298,10 +301,8 @@ public sealed class GoalWorkDispatcher : BackgroundService
                 return;
             }
 
-            var knownFailure = exception is ProviderExecutionException
-            {
-                Outcome: ProviderExecutionOutcome.Failed or ProviderExecutionOutcome.Rejected
-            };
+            var knownFailure = exception is ProviderExecutionException &&
+                ProviderFailureClassifier.Classify(exception) == ProviderFailureClass.NotDelivered;
             await _workStore.FailAsync(
                 work.WorkId,
                 RequireLease(work),

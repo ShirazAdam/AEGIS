@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using System.Text;
+using Aegis.Agents;
 using Aegis.Api;
 using Aegis.Audit;
 using Aegis.ExecutionGraph;
@@ -36,6 +37,11 @@ public sealed class SqlServerGoalWorkTests
         const string text = "sensitive goal response";
         var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(text)));
         var encrypted = protector.Protect(submission.TenantId, submission.ExecutionId, claimed.WorkId, text);
+        Assert.False(await store.CompleteAsync(claimed.WorkId, claimed.LeaseToken.Value,
+            digest, encrypted, "provider", "model"));
+        await RecordProviderCompletionAsync(connectionString, claimed, digest);
+        Assert.False(await store.CompleteAsync(claimed.WorkId, claimed.LeaseToken.Value,
+            new string('B', 64), encrypted, "provider", "model"));
         Assert.True(await store.CompleteAsync(claimed.WorkId, claimed.LeaseToken.Value,
             digest, encrypted, "provider", "model"));
 
@@ -112,6 +118,7 @@ public sealed class SqlServerGoalWorkTests
             ExecutionNodeType.Agent, "goal-worker", DateTimeOffset.UtcNow));
         Assert.True(await store.MarkDispatchStartedAsync(claimed.WorkId, claimed.LeaseToken!.Value));
         var digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("response")));
+        await RecordProviderCompletionAsync(connectionString, claimed, digest);
         var protector = new GoalResponseProtector(new ConfigurationBuilder().AddInMemoryCollection(
             new Dictionary<string, string?>
             {
@@ -302,6 +309,155 @@ public sealed class SqlServerGoalWorkTests
             .ReplayAsync(submission.TenantId, submission.ExecutionId);
         Assert.True(replay.IntegrityVerified);
         Assert.Contains(replay.Events, item => item.Attributes.Values.Contains("Uncertain"));
+    }
+
+    [GoalWorkSqlServerFact]
+    public async Task ConcurrentProviderClaimsAreScopedAndExpiryFencesBothDispatchAndReconciliation()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("AEGIS_GOAL_TEST_SQLSERVER_CONNECTION_STRING")!;
+        await new SqlServerExecutionGraphMigrator(connectionString).MigrateAsync();
+        var key = new ProviderOperationKey(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var hash = new string('A', 64);
+        var results = await Task.WhenAll(Enumerable.Range(0, 6).Select(_ =>
+            new SqlServerProviderExecutionLedger(connectionString).ClaimAsync(key, hash, true, null).AsTask()));
+        var first = Assert.Single(results.OfType<ProviderExecutionClaim>());
+        var ledger = new SqlServerProviderExecutionLedger(connectionString);
+        Assert.NotNull(await ledger.ClaimAsync(key with { TenantId = Guid.NewGuid() }, hash, true, null));
+        Assert.NotNull(await ledger.ClaimAsync(key with { ExecutionId = Guid.NewGuid() }, hash, true, null));
+
+        await ExpireProviderLeaseAsync(connectionString, first);
+        Assert.False(await ledger.MarkStartedAsync(first));
+        var replacement = Assert.IsType<ProviderExecutionClaim>(await ledger.ClaimAsync(key, hash, true, null));
+        Assert.False(replacement.ReconciliationOnly);
+        Assert.NotEqual(first.LeaseToken, replacement.LeaseToken);
+        Assert.False(await ledger.MarkStartedAsync(first));
+        Assert.True(await ledger.MarkStartedAsync(replacement));
+        Assert.False(await ledger.MarkStartedAsync(replacement));
+        await ExpireProviderLeaseAsync(connectionString, replacement);
+        Assert.Null(await ledger.ClaimAsync(key, new string('B', 64), true, null));
+        Assert.Null(await ledger.ClaimAsync(key, hash, false, null));
+        var lookup = Assert.IsType<ProviderExecutionClaim>(await ledger.ClaimAsync(key, hash, true, null));
+        Assert.True(lookup.ReconciliationOnly);
+        Assert.False(await ledger.FinishAsync(replacement, ProviderExecutionOutcome.Rejected, null));
+        Assert.Null(await ledger.ClaimAsync(key, hash, true, null));
+        Assert.True(await ledger.MarkStartedAsync(lookup));
+        Assert.False(await ledger.FinishAsync(lookup with { ReconciliationOnly = false }, ProviderExecutionOutcome.Rejected, null));
+        Assert.True(await ledger.FinishAsync(lookup, ProviderExecutionOutcome.Completed, hash));
+        Assert.False(await ledger.FinishAsync(lookup, ProviderExecutionOutcome.Uncertain, null));
+        Assert.Null(await ledger.ClaimAsync(key, hash, true, null));
+    }
+
+    [GoalWorkSqlServerFact]
+    public async Task OnlyConfirmedNonDeliveryPermitsAnIdenticalRetryAndNeverAReplayOfAFallbackRoute()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("AEGIS_GOAL_TEST_SQLSERVER_CONNECTION_STRING")!;
+        await new SqlServerExecutionGraphMigrator(connectionString).MigrateAsync();
+        var key = new ProviderOperationKey(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var hash = new string('A', 64);
+        var ledger = new SqlServerProviderExecutionLedger(connectionString);
+        var first = Assert.IsType<ProviderExecutionClaim>(await ledger.ClaimAsync(key, hash, false, null));
+        Assert.False(await ledger.FinishAsync(first, ProviderExecutionOutcome.Rejected, null));
+        Assert.True(await ledger.MarkStartedAsync(first));
+        Assert.True(await ledger.FinishAsync(first, ProviderExecutionOutcome.Rejected, null));
+        Assert.Null(await ledger.ClaimAsync(key, new string('B', 64), false, null));
+        Assert.Null(await ledger.ClaimAsync(key, hash, false, null, allowRejectedRetry: false));
+        var restarted = new SqlServerProviderExecutionLedger(connectionString);
+        var retry = Assert.IsType<ProviderExecutionClaim>(await restarted.ClaimAsync(key, hash, false, null));
+        Assert.False(retry.ReconciliationOnly);
+        Assert.True(await restarted.MarkStartedAsync(retry));
+        await ExpireProviderLeaseAsync(connectionString, retry);
+        Assert.Null(await restarted.ClaimAsync(key, hash, false, null));
+        Assert.Null(await restarted.ClaimAsync(key, hash, true, null));
+        Assert.False(await ledger.FinishAsync(retry, ProviderExecutionOutcome.Completed, hash));
+    }
+
+    [GoalWorkSqlServerFact]
+    public async Task CrashBeforeGoalCommitPinsCompletedDigestAndFailedLookupCannotPublishIt()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("AEGIS_GOAL_TEST_SQLSERVER_CONNECTION_STRING")!;
+        await new SqlServerExecutionGraphMigrator(connectionString).MigrateAsync();
+        var store = new SqlServerGoalWorkStore(connectionString);
+        var submission = CreateSubmission(Guid.NewGuid(), Guid.NewGuid());
+        var work = await store.SubmitAsync(submission);
+        await new SqlServerExecutionGraph(connectionString).AddNodeAsync(new ExecutionNode(
+            work.TenantId, GoalSubmissionService.StableId(work.TenantId, work.OperationId, "goal-agent"),
+            ExecutionNodeType.Agent, "goal-worker", DateTimeOffset.UtcNow));
+        var first = Assert.IsType<GoalWorkItem>(await store.ClaimNextAsync("first", TimeSpan.FromMinutes(2)));
+        Assert.Equal(work.WorkId, first.WorkId);
+        Assert.True(await store.MarkDispatchStartedAsync(first.WorkId, first.LeaseToken!.Value));
+        var key = new ProviderOperationKey(work.TenantId, work.ExecutionId, work.OperationId);
+        var ledger = new SqlServerProviderExecutionLedger(connectionString);
+        var claim = Assert.IsType<ProviderExecutionClaim>(
+            await ledger.ClaimAsync(key, work.ContentSha256, true, first.LeaseToken));
+        Assert.True(await ledger.MarkStartedAsync(claim));
+        var hash = new string('A', 64);
+        Assert.True(await ledger.FinishAsync(claim, ProviderExecutionOutcome.Completed, hash));
+
+        await using var connection = new SqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var expire = new SqlCommand("""
+            UPDATE dbo.ExecutionWorkItems SET LeaseUntil = DATEADD(SECOND, -1, SYSUTCDATETIME()) WHERE WorkId = @id;
+            """, connection);
+        expire.Parameters.AddWithValue("@id", work.WorkId);
+        Assert.Equal(1, await expire.ExecuteNonQueryAsync());
+        Assert.Null(await store.ClaimNextAsync("recover", TimeSpan.FromMinutes(2)));
+        await using var due = new SqlCommand("""
+            UPDATE dbo.ExecutionWorkItems SET NextAttemptAt = DATEADD(SECOND, -1, SYSUTCDATETIME())
+            WHERE WorkId = @id AND ProviderRecoveryOnly = 1;
+            """, connection);
+        due.Parameters.AddWithValue("@id", work.WorkId);
+        Assert.Equal(1, await due.ExecuteNonQueryAsync());
+        var second = Assert.IsType<GoalWorkItem>(await store.ClaimNextAsync("second", TimeSpan.FromMinutes(2)));
+        Assert.True(await store.MarkDispatchStartedAsync(work.WorkId, second.LeaseToken!.Value));
+        var lookup = Assert.IsType<ProviderExecutionClaim>(
+            await ledger.ClaimAsync(key, work.ContentSha256, true, second.LeaseToken));
+        Assert.True(lookup.ReconciliationOnly);
+        Assert.Equal(hash, lookup.CompletedOutputHash);
+        Assert.True(await ledger.MarkStartedAsync(lookup));
+        Assert.False(await ledger.FinishAsync(lookup, ProviderExecutionOutcome.Completed, new string('B', 64)));
+        Assert.True(await ledger.FinishAsync(lookup, ProviderExecutionOutcome.Uncertain, null));
+        Assert.False(await store.CompleteAsync(work.WorkId, second.LeaseToken.Value, hash,
+            new ProtectedGoalResponse("key", "AAAAAAAAAAAAAAAA", "", "AAAAAAAAAAAAAAAAAAAAAA=="), "provider", "model"));
+        Assert.True(await store.FailAsync(work.WorkId, second.LeaseToken.Value, "LookupFailed", true));
+        Assert.Equal(GoalWorkStatus.Uncertain, (await store.GetAsync(work.TenantId, work.WorkId))!.Status);
+        Assert.Null(await store.GetResponseAsync(work.TenantId, work.ExecutionId, work.SubjectId));
+    }
+
+    [GoalWorkSqlServerFact]
+    public async Task ExistingProviderAuditWithoutALedgerRowDoesNotPermitLegacyReplay()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("AEGIS_GOAL_TEST_SQLSERVER_CONNECTION_STRING")!;
+        await new SqlServerExecutionGraphMigrator(connectionString).MigrateAsync();
+        var key = new ProviderOperationKey(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var hash = new string('A', 64);
+        await new SqlServerAuditEventStore(connectionString).AppendAsync(
+            new ProviderExecutionEvent("provider", "model", "agent", "Conversation", key.OperationId,
+                AuditEventPhase.Started, "Started", hash).ToAuditEvent(key.TenantId, key.ExecutionId, "actor"));
+        Assert.Null(await new SqlServerProviderExecutionLedger(connectionString).ClaimAsync(key, hash, true, null));
+    }
+
+    private static async Task ExpireProviderLeaseAsync(string connectionString, ProviderExecutionClaim claim)
+    {
+        await using var connection = new SqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new SqlCommand("""
+            UPDATE dbo.ProviderExecutions SET LeaseUntil = DATEADD(SECOND, -1, SYSUTCDATETIME())
+            WHERE LeaseToken = @token;
+            """, connection);
+        command.Parameters.AddWithValue("@token", claim.LeaseToken);
+        Assert.Equal(1, await command.ExecuteNonQueryAsync());
+    }
+
+    private static async Task RecordProviderCompletionAsync(string connectionString, GoalWorkItem work, string digest)
+    {
+        var ledger = new SqlServerProviderExecutionLedger(connectionString);
+        var key = new ProviderOperationKey(work.TenantId, work.ExecutionId, work.OperationId);
+        Assert.Null(await ledger.ClaimAsync(key, work.ContentSha256, false, null));
+        Assert.Null(await ledger.ClaimAsync(key, work.ContentSha256, false, Guid.NewGuid()));
+        var claim = Assert.IsType<ProviderExecutionClaim>(
+            await ledger.ClaimAsync(key, work.ContentSha256, false, work.LeaseToken));
+        Assert.True(await ledger.MarkStartedAsync(claim));
+        Assert.True(await ledger.FinishAsync(claim, ProviderExecutionOutcome.Completed, digest));
     }
 
     private static GoalSubmissionRecord CreateSubmission(Guid tenant, Guid operation)

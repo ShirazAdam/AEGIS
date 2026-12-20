@@ -9,6 +9,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using Aegis.Agents;
 using Aegis.Api;
 using Aegis.Audit;
 using Aegis.Governance;
@@ -191,6 +192,7 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
                 await transport.Entered.Task.WaitAsync(Deadline);
                 var dispatching = await GetWorkAsync(execution);
                 Assert.Equal(GoalWorkStatus.Dispatching, dispatching.Status);
+                Assert.Equal("Dispatching", await ProviderStatusAsync(execution));
                 Assert.False(await Store.MarkDispatchStartedAsync(dispatching.WorkId, dispatching.LeaseToken!.Value));
                 await ExpireLeaseAsync(dispatching.WorkId);
                 Assert.Null(await Store.ClaimNextAsync("replacement-worker", TimeSpan.FromMinutes(2)));
@@ -219,6 +221,7 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
             var uncertain = await GetWorkAsync(execution);
             Assert.Equal(GoalWorkStatus.Uncertain, uncertain.Status);
             Assert.Equal("LeaseExpiredAfterDispatchStart", uncertain.LastErrorCode);
+            Assert.Equal("Uncertain", await ProviderStatusAsync(execution));
             Assert.Equal(1, uncertain.Attempt);
             Assert.Null(await Store.GetResponseAsync(_tenant, execution, Subject));
             await AssertResponseStatusAsync(restartedOwner, execution, HttpStatusCode.NotFound);
@@ -230,6 +233,138 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
         {
             await restartedWorker.StopAsync(CancellationToken.None);
         }
+    }
+
+    [GoalEndToEndSqlFact]
+    public async Task RestartAfterPossibleDeliveryOnlyRetrievesTheOriginalScopedResult()
+    {
+        var provider = new RetrievableProvider();
+        Guid execution;
+        await using (var original = CreateHost(new ModelTransport(), provider: provider))
+        using (var owner = CreateClient(original, _tenant, Subject))
+        {
+            execution = await SubmitAsync(owner);
+            var worker = original.Services.GetRequiredService<GoalWorkDispatcher>();
+            await worker.StartAsync(CancellationToken.None);
+            try
+            {
+                await provider.Entered.Task.WaitAsync(Deadline);
+                var dispatching = await GetWorkAsync(execution);
+                Assert.Equal("Dispatching", await ProviderStatusAsync(execution));
+                await ExpireLeaseAsync(dispatching.WorkId);
+                Assert.Null(await Store.ClaimNextAsync("recovery", TimeSpan.FromMinutes(2)));
+                var retry = await GetWorkAsync(execution);
+                Assert.Equal(GoalWorkStatus.Pending, retry.Status);
+                Assert.True(retry.ProviderRecoveryOnly);
+                Assert.Equal("Uncertain", await ProviderStatusAsync(execution));
+                Assert.Null(await Store.GetResponseAsync(_tenant, execution, Subject));
+            }
+            finally
+            {
+                provider.Resume.TrySetResult();
+                await worker.StopAsync(CancellationToken.None);
+            }
+        }
+
+        Assert.Equal("Uncertain", await ProviderStatusAsync(execution));
+        var key = new ProviderOperationKey(_tenant, execution, execution);
+        Assert.Equal(key, Assert.Single(provider.Requests));
+        var restartedProvider = new RetrievableProvider();
+        await using var restarted = CreateHost(new ModelTransport(), provider: restartedProvider);
+        using var restartedOwner = CreateClient(restarted, _tenant, Subject);
+        var restartedWorker = restarted.Services.GetRequiredService<GoalWorkDispatcher>();
+        await restartedWorker.StartAsync(CancellationToken.None);
+        try
+        {
+            var completed = await WaitForStatusAsync(execution, GoalWorkStatus.Completed);
+            Assert.Equal(2, completed.Attempt);
+            Assert.Equal("Completed", await ProviderStatusAsync(execution));
+            Assert.Empty(restartedProvider.Requests);
+            Assert.Equal(key, Assert.Single(restartedProvider.Lookups));
+            await AssertResponseAsync(restartedOwner, execution);
+            await AssertStoredResponseAsync(execution, "old-key");
+            var events = await ReadAuditAsync(execution);
+            Assert.Single(events, item => HasGoalStatus(item, "DispatchStarted"));
+            Assert.Single(events, item => HasGoalStatus(item, "ReconciliationStarted"));
+            var lookup = Assert.Single(events, item => item.Kind == AuditEventKind.Provider &&
+                item.Phase == AuditEventPhase.Completed && item.Attributes.ContainsKey("reconciliationOnly"));
+            Assert.NotEqual(execution, lookup.OperationId);
+            Assert.Equal(execution.ToString("D"), lookup.Attributes["originalOperationId"]);
+        }
+        finally
+        {
+            await restartedWorker.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [GoalEndToEndSqlFact]
+    public async Task ExplicitRefusalIsAuditedBeforeBoundedRetryWithTheSameKey()
+    {
+        var transport = new ModelTransport(rejectFirst: true);
+        await using var host = CreateHost(transport);
+        using var owner = CreateClient(host, _tenant, Subject);
+        var execution = await SubmitAsync(owner);
+        var worker = host.Services.GetRequiredService<GoalWorkDispatcher>();
+        await worker.StartAsync(CancellationToken.None);
+        try
+        {
+            var completed = await WaitForStatusAsync(execution, GoalWorkStatus.Completed);
+            Assert.Equal(2, completed.Attempt);
+            Assert.Equal("Completed", await ProviderStatusAsync(execution));
+            Assert.Equal(2, transport.Keys.Count);
+            Assert.Single(transport.Keys.Distinct());
+            Assert.Equal(transport.Requests.First(), transport.Requests.Last());
+            var replay = await new ExecutionReplayService(new SqlServerAuditEventStore(_connectionString))
+                .ReplayAsync(_tenant, execution);
+            Assert.True(replay.IntegrityVerified);
+            Assert.True(replay.IsComplete);
+            Assert.Single(replay.Events, item => HasGoalStatus(item, "ProviderRejected"));
+            Assert.Single(replay.Events, item => item.Kind == AuditEventKind.Provider &&
+                item.Attributes.TryGetValue("outcome", out var outcome) && outcome == "Rejected");
+            await AssertResponseAsync(owner, execution);
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+        }
+    }
+
+    [GoalEndToEndSqlFact]
+    public async Task TerminalAuditFailureAfterDeliveryWithholdsOutputAndParksWork()
+    {
+        var transport = new ModelTransport();
+        await using var host = CreateHost(transport);
+        using var owner = CreateClient(host, _tenant, Subject);
+        var execution = await SubmitAsync(owner);
+        await ExecuteSqlAsync($"""
+            CREATE TRIGGER dbo.TR_ProviderTerminalAuditFailure ON dbo.ExecutionAuditEvents AFTER INSERT AS
+            BEGIN
+                SET NOCOUNT ON;
+                IF EXISTS (SELECT 1 FROM inserted WHERE ExecutionId = '{execution:D}'
+                    AND EventKind = {(int)AuditEventKind.Provider} AND Phase = {(int)AuditEventPhase.Completed})
+                    THROW 51020, 'Injected provider completion audit failure.', 1;
+            END;
+            """);
+        var worker = host.Services.GetRequiredService<GoalWorkDispatcher>();
+        try
+        {
+            await worker.StartAsync(CancellationToken.None);
+            await WaitForStatusAsync(execution, GoalWorkStatus.Uncertain);
+        }
+        finally
+        {
+            await worker.StopAsync(CancellationToken.None);
+            await ExecuteSqlAsync("DROP TRIGGER dbo.TR_ProviderTerminalAuditFailure;");
+        }
+
+        Assert.Equal("Uncertain", await ProviderStatusAsync(execution));
+        Assert.Equal(execution, await SubmitAsync(owner, execution, GoalWorkStatus.Uncertain));
+        Assert.Null(await Store.ClaimNextAsync("restart", TimeSpan.FromMinutes(2)));
+        Assert.Single(transport.Requests);
+        await AssertResponseStatusAsync(owner, execution, HttpStatusCode.NotFound);
+        var events = await ReadAuditAsync(execution);
+        Assert.Contains(events, item => item.Kind == AuditEventKind.Provider &&
+            item.Attributes.TryGetValue("outcome", out var outcome) && outcome == "Uncertain");
     }
 
     [GoalEndToEndSqlFact]
@@ -282,7 +417,7 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
 
     private SqlServerGoalWorkStore Store => new(_connectionString);
 
-    private GoalHost CreateHost(ModelTransport transport, bool rotate = false)
+    private GoalHost CreateHost(ModelTransport transport, bool rotate = false, IExecutionProvider? provider = null)
     {
         var values = new Dictionary<string, string?>
         {
@@ -337,7 +472,7 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
             }
         }
 
-        return new GoalHost(values, _credentials.Key, transport);
+        return new GoalHost(values, _credentials.Key, transport, provider);
     }
 
     private HttpClient CreateClient(GoalHost host, Guid tenant, string subject)
@@ -396,6 +531,25 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
 
     private async Task<GoalWorkItem> GetWorkAsync(Guid execution) =>
         Assert.IsType<GoalWorkItem>(await Store.GetAsync(_tenant, GoalSubmissionService.StableId(_tenant, execution, "goal-work")));
+
+    private async Task<string> ProviderStatusAsync(Guid execution)
+    {
+        await using var connection = new SqlConnection(_connectionString);
+        await connection.OpenAsync();
+        await using var command = new SqlCommand("""
+            SELECT Status, RequestHash, OutputHash, LeaseToken FROM dbo.ProviderExecutions
+            WHERE TenantId = @tenant AND ExecutionId = @id AND OperationId = @id;
+            """, connection);
+        command.Parameters.AddWithValue("@tenant", _tenant);
+        command.Parameters.AddWithValue("@id", execution);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        var status = reader.GetString(0);
+        Assert.True(AuditEventIntegrity.IsHash(reader.GetString(1)));
+        Assert.Equal(status == "Completed" ? AnswerDigest() : null, reader.IsDBNull(2) ? null : reader.GetString(2));
+        Assert.Equal(status != "Dispatching", reader.IsDBNull(3));
+        return status;
+    }
 
     private async Task<GoalWorkItem> WaitForStatusAsync(Guid execution, GoalWorkStatus status)
     {
@@ -503,7 +657,8 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
     }
 
     private sealed class GoalHost(
-        Dictionary<string, string?> settings, SecurityKey signingKey, ModelTransport transport) : WebApplicationFactory<Program>
+        Dictionary<string, string?> settings, SecurityKey signingKey, ModelTransport transport,
+        IExecutionProvider? provider) : WebApplicationFactory<Program>
     {
         protected override IHost CreateHost(IHostBuilder builder)
         {
@@ -538,22 +693,62 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
                 });
                 services.AddHttpClient<OpenAiCompatibleProvider>()
                     .ConfigurePrimaryHttpMessageHandler(() => transport);
+                if (provider is not null)
+                {
+                    services.AddSingleton(new ProviderRegistry([provider]));
+                }
                 services.AddSingleton<GoalTextMetricsTool>();
                 services.AddSingleton<GoalWorkDispatcher>();
             });
         }
     }
 
-    private sealed class ModelTransport(bool pause = false) : HttpMessageHandler
+    private sealed class RetrievableProvider : IExecutionProvider, IProviderOperationReconciler
+    {
+        public string ProviderId => Provider;
+        public string RecoveryNamespace => "fixture-account";
+        public ProviderCapabilities Capabilities { get; } = new(Provider, [Model], true, false, ProviderCostReporting.None);
+        public ConcurrentQueue<ProviderOperationKey> Requests { get; } = new();
+        public ConcurrentQueue<ProviderOperationKey> Lookups { get; } = new();
+        public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public async ValueTask<ProviderExecutionResponse> ExecuteAsync(
+            ProviderExecutionRequest request, CancellationToken cancellationToken = default)
+        {
+            Requests.Enqueue(new(request.TenantId, request.ExecutionId, request.OperationId));
+            Entered.TrySetResult();
+            await Resume.Task.WaitAsync(Deadline);
+            return Response(request.OperationId);
+        }
+
+        public ValueTask<ProviderOperationResult?> RetrieveAsync(
+            ProviderOperationKey key, string modelId, CancellationToken cancellationToken = default)
+        {
+            Lookups.Enqueue(key);
+            return ValueTask.FromResult<ProviderOperationResult?>(new(key, modelId, Response(key.OperationId)));
+        }
+
+        private static ProviderExecutionResponse Response(Guid operationId) =>
+            new(operationId, Provider, ProviderExecutionOutcome.Completed, ProviderCost.Unknown, Answer);
+    }
+
+    private sealed class ModelTransport(bool pause = false, bool rejectFirst = false) : HttpMessageHandler
     {
         public ConcurrentQueue<string> Requests { get; } = new();
+        public ConcurrentQueue<string> Keys { get; } = new();
         public TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public TaskCompletionSource Resume { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Requests.Enqueue(await request.Content!.ReadAsStringAsync(cancellationToken));
+            Keys.Enqueue(request.Headers.GetValues("Idempotency-Key").Single());
             Entered.TrySetResult();
+            if (rejectFirst && Requests.Count == 1)
+            {
+                return new HttpResponseMessage(HttpStatusCode.Forbidden);
+            }
             if (pause)
             {
                 await Resume.Task.WaitAsync(cancellationToken);

@@ -160,6 +160,7 @@ public sealed class ProviderExecutionService
     private readonly IAuditEventStore _auditEventStore;
     private readonly IDataContextProvider? _dataContextProvider;
     private readonly IScopeManager? _scopeManager;
+    private readonly IProviderExecutionLedger? _ledger;
 
     public ProviderExecutionService(
         ProviderRegistry registry,
@@ -167,7 +168,8 @@ public sealed class ProviderExecutionService
         IGovernedOperationExecutor operationExecutor,
         IAuditEventStore auditEventStore,
         IDataContextProvider? dataContextProvider = null,
-        ProviderAgentDelegation? delegation = null)
+        ProviderAgentDelegation? delegation = null,
+        IProviderExecutionLedger? ledger = null)
     {
         _registry = registry ?? throw new ArgumentNullException(nameof(registry));
         _scopeAccessor = scopeAccessor ?? throw new ArgumentNullException(nameof(scopeAccessor));
@@ -175,6 +177,7 @@ public sealed class ProviderExecutionService
         _auditEventStore = auditEventStore ?? throw new ArgumentNullException(nameof(auditEventStore));
         _dataContextProvider = dataContextProvider;
         _scopeManager = delegation?.ScopeManager;
+        _ledger = ledger;
     }
 
     public ValueTask<ProviderExecutionResponse> ExecuteAsync(
@@ -199,7 +202,7 @@ public sealed class ProviderExecutionService
     /// Executes one provider request with prior conversation turns already selected for this route. The history is
     /// covered by the audited input hash, and its turn count and content hash (never its content) are audited.
     /// </summary>
-    public async ValueTask<ProviderExecutionResponse> ExecuteAsync(
+    public ValueTask<ProviderExecutionResponse> ExecuteAsync(
         string providerId,
         string modelId,
         string agentId,
@@ -207,7 +210,20 @@ public sealed class ProviderExecutionService
         string instructions,
         AgentInvocationRequest invocation,
         ProviderConversationHistory history,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        ExecuteAttemptAsync(providerId, modelId, agentId, agentRole, instructions, invocation, history, cancellationToken);
+
+    internal async ValueTask<ProviderExecutionResponse> ExecuteAttemptAsync(
+        string providerId,
+        string modelId,
+        string agentId,
+        AegisAgentRole agentRole,
+        string instructions,
+        AgentInvocationRequest invocation,
+        ProviderConversationHistory history,
+        CancellationToken cancellationToken,
+        ProviderGoalLease? goalLease = null,
+        bool routedAttempt = false)
     {
         ArgumentNullException.ThrowIfNull(invocation);
         ArgumentNullException.ThrowIfNull(history);
@@ -233,9 +249,13 @@ public sealed class ProviderExecutionService
 
         var providerModelId = $"{providerId}/{modelId}";
         var providerReturnedResponse = false;
+        ProviderExecutionClaim? startedClaim = null;
+        ProviderExecutionResponse? completed = null;
+        ProviderExecutionException? reportedFailure = null;
+        var definitelyRejected = false;
         try
         {
-            return await _operationExecutor.ExecuteAgentAsync(
+            completed = await _operationExecutor.ExecuteAgentAsync(
                 scope,
                 agentId,
                 async agentToken =>
@@ -292,15 +312,20 @@ public sealed class ProviderExecutionService
                                 inputHash,
                                 key,
                                 agentScope,
+                                invocation.ConversationId,
+                                goalLease,
+                                routedAttempt,
+                                claim => startedClaim = claim,
                                 token);
                             if (response.Outcome != ProviderExecutionOutcome.Completed)
                             {
-                                throw new ProviderExecutionException(
+                                reportedFailure = new ProviderExecutionException(
                                     response.OperationId,
                                     response.ProviderId,
                                     response.Outcome,
                                     response.ErrorCode ?? "ProviderExecutionFailed",
                                     $"Provider execution ended with outcome '{response.Outcome}'.");
+                                throw reportedFailure;
                             }
 
                             providerReturnedResponse = true;
@@ -309,9 +334,12 @@ public sealed class ProviderExecutionService
                         cancellationToken: agentToken);
                 },
                 cancellationToken: cancellationToken);
+            return completed;
         }
-        catch (ProviderExecutionException)
+        catch (ProviderExecutionException exception)
         {
+            definitelyRejected = ReferenceEquals(exception, reportedFailure) &&
+                ProviderFailureClassifier.Classify(exception) == ProviderFailureClass.NotDelivered;
             throw;
         }
         catch (Exception exception) when (providerReturnedResponse)
@@ -323,6 +351,35 @@ public sealed class ProviderExecutionService
                 "ProviderOutcomeUnknown",
                 "The provider returned, but a required terminal Aegis audit event could not be confirmed.",
                 exception);
+        }
+        finally
+        {
+            // Do not unlock a retry or expose output until the enclosing model and agent audits also succeeded.
+            if (startedClaim is not null && _ledger is not null)
+            {
+                var outcome = completed is not null ? ProviderExecutionOutcome.Completed :
+                    definitelyRejected ? ProviderExecutionOutcome.Rejected : ProviderExecutionOutcome.Uncertain;
+                await FinishClaimAsync(_ledger, startedClaim, providerId, outcome, completed?.Output);
+            }
+        }
+    }
+
+    private static async ValueTask FinishClaimAsync(
+        IProviderExecutionLedger ledger, ProviderExecutionClaim claim, string providerId,
+        ProviderExecutionOutcome outcome, string? output)
+    {
+        try
+        {
+            if (!await ledger.FinishAsync(claim, outcome, output is null ? null : Hash(output), CancellationToken.None))
+            {
+                throw new InvalidOperationException("The provider execution lease was lost.");
+            }
+        }
+        catch (Exception exception)
+        {
+            throw new ProviderExecutionException(claim.Key.OperationId, providerId,
+                ProviderExecutionOutcome.Uncertain, "ProviderOutcomeUnknown",
+                "The provider execution could not be confirmed durably.", exception);
         }
     }
 
@@ -421,9 +478,50 @@ public sealed class ProviderExecutionService
         string inputHash,
         ProviderOperationKey key,
         ExecutionScope scope,
+        Guid conversationId,
+        ProviderGoalLease? goalLease,
+        bool routedAttempt,
+        Action<ProviderExecutionClaim> onStarted,
         CancellationToken cancellationToken)
     {
-        Reserve(key, request);
+        var reconciler = provider as IProviderOperationReconciler;
+        ProviderExecutionClaim? claim = null;
+        if (_ledger is null)
+        {
+            if (goalLease is { ReconciliationOnly: true })
+            {
+                throw new InvalidOperationException("Goal recovery requires a durable provider ledger.");
+            }
+
+            Reserve(key, request);
+        }
+        else
+        {
+            var recoveryNamespace = reconciler?.RecoveryNamespace;
+            if (reconciler is not null && string.IsNullOrWhiteSpace(recoveryNamespace))
+            {
+                throw new InvalidOperationException("A provider recovery namespace is required.");
+            }
+
+            var requestHash = Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                request.ProviderId, request.ModelId, request.AgentId, request.AgentRole, scope.SubjectId,
+                scope.ActorId, conversationId, inputHash, recoveryNamespace, routedAttempt
+            })));
+            claim = await _ledger.ClaimAsync(key, requestHash, reconciler is not null, goalLease?.Token,
+                allowRejectedRetry: !routedAttempt, cancellationToken);
+            if (claim is null || claim.Key != key || claim.GoalLeaseToken != goalLease?.Token ||
+                (goalLease is not null && goalLease.ReconciliationOnly != claim.ReconciliationOnly) ||
+                (claim.ReconciliationOnly && reconciler is null))
+            {
+                throw new ProviderExecutionException(request.OperationId, request.ProviderId,
+                    ProviderExecutionOutcome.Uncertain, "ProviderOperationBlocked",
+                    "The operation is already recorded, conflicts with its original request or cannot be safely recovered.");
+            }
+        }
+
+        var auditOperationId = claim is { Attempt: > 1 } ? Guid.NewGuid() : key.OperationId;
+        var lookup = claim is { ReconciliationOnly: true };
         var startPersisted = false;
         var providerInvoked = false;
         try
@@ -431,6 +529,8 @@ public sealed class ProviderExecutionService
             await AppendEventAsync(
                 request,
                 scope,
+                auditOperationId,
+                lookup,
                 AuditEventPhase.Started,
                 "Started",
                 inputHash,
@@ -444,18 +544,35 @@ public sealed class ProviderExecutionService
             startPersisted = true;
             cancellationToken.ThrowIfCancellationRequested();
 
+            if (claim is not null)
+            {
+                if (_ledger is null || !await _ledger.MarkStartedAsync(claim, cancellationToken))
+                {
+                    throw new ProviderExecutionException(key.OperationId, request.ProviderId,
+                        ProviderExecutionOutcome.Uncertain, "ProviderLeaseLost", "The provider lease is no longer current.");
+                }
+
+                onStarted(claim);
+            }
+
             providerInvoked = true;
-            var response = await provider.ExecuteAsync(request, cancellationToken);
+            var response = claim is { ReconciliationOnly: true }
+                ? await RetrieveAsync(reconciler ?? throw new InvalidOperationException("Provider lookup is unavailable."),
+                    claim, request, cancellationToken)
+                : await provider.ExecuteAsync(request, cancellationToken);
             ValidateResponse(capabilities, request, response);
             var phase = response.Outcome == ProviderExecutionOutcome.Completed
                 ? AuditEventPhase.Completed
                 : AuditEventPhase.Failed;
-            await AppendResponseEventAsync(request, scope, inputHash, response, phase, CancellationToken.None);
+            await AppendResponseEventAsync(request, scope, auditOperationId, lookup, inputHash, response, phase, CancellationToken.None);
             return response;
         }
         catch (Exception exception) when (!providerInvoked)
         {
-            Release(key);
+            if (_ledger is null)
+            {
+                Release(key);
+            }
             if (startPersisted)
             {
                 try
@@ -463,8 +580,10 @@ public sealed class ProviderExecutionService
                     await AppendEventAsync(
                         request,
                         scope,
+                        auditOperationId,
+                        lookup,
                         AuditEventPhase.Failed,
-                        "Rejected",
+                        lookup ? "Uncertain" : "Rejected",
                         inputHash,
                         null,
                         null,
@@ -498,6 +617,8 @@ public sealed class ProviderExecutionService
                 await AppendResponseEventAsync(
                     request,
                     scope,
+                    auditOperationId,
+                    lookup,
                     inputHash,
                     unknown,
                     AuditEventPhase.Failed,
@@ -522,6 +643,24 @@ public sealed class ProviderExecutionService
                 "The provider may have executed; do not retry this operation identifier without provider-side idempotency.",
                 exception);
         }
+    }
+
+    private static async ValueTask<ProviderExecutionResponse> RetrieveAsync(
+        IProviderOperationReconciler reconciler,
+        ProviderExecutionClaim claim,
+        ProviderExecutionRequest request,
+        CancellationToken cancellationToken)
+    {
+        var result = await reconciler.RetrieveAsync(claim.Key, request.ModelId, cancellationToken);
+        if (result is null || result.Key != claim.Key ||
+            !StringComparer.Ordinal.Equals(result.ModelId, request.ModelId) ||
+            result.Response is not { Outcome: ProviderExecutionOutcome.Completed, Output: { } output } ||
+            (claim.CompletedOutputHash is not null && !StringComparer.Ordinal.Equals(claim.CompletedOutputHash, Hash(output))))
+        {
+            throw new InvalidOperationException("The provider could not confirm the original scoped result.");
+        }
+
+        return result.Response;
     }
 
     private void Reserve(ProviderOperationKey key, ProviderExecutionRequest request)
@@ -563,6 +702,8 @@ public sealed class ProviderExecutionService
     private async ValueTask AppendResponseEventAsync(
         ProviderExecutionRequest request,
         ExecutionScope scope,
+        Guid auditOperationId,
+        bool lookup,
         string inputHash,
         ProviderExecutionResponse response,
         AuditEventPhase phase,
@@ -570,6 +711,8 @@ public sealed class ProviderExecutionService
         await AppendEventAsync(
             request,
             scope,
+            auditOperationId,
+            lookup,
             phase,
             response.Outcome.ToString(),
             inputHash,
@@ -584,6 +727,8 @@ public sealed class ProviderExecutionService
     private async ValueTask AppendEventAsync(
         ProviderExecutionRequest request,
         ExecutionScope scope,
+        Guid auditOperationId,
+        bool lookup,
         AuditEventPhase phase,
         string outcome,
         string inputHash,
@@ -600,7 +745,7 @@ public sealed class ProviderExecutionService
             request.ModelId,
             request.AgentId,
             request.AgentRole.ToString(),
-            request.OperationId,
+            auditOperationId,
             phase,
             outcome,
             inputHash,
@@ -614,7 +759,9 @@ public sealed class ProviderExecutionService
             cost.Currency,
             request.History.IsEmpty ? null : request.History.Turns.Count,
             request.History.IsEmpty ? null : request.History.OmittedTurnCount,
-            request.History.IsEmpty ? null : HashHistory(request.History))
+            request.History.IsEmpty ? null : HashHistory(request.History),
+            auditOperationId == request.OperationId ? null : request.OperationId,
+            lookup)
             .ToAuditEvent(scope.TenantId, scope.ExecutionId, scope.ActorId);
         await _auditEventStore.AppendAsync(auditEvent, cancellationToken);
     }
@@ -675,15 +822,19 @@ public sealed class ProviderExecutionService
         }
     }
 
-    private readonly record struct ProviderOperationKey(Guid TenantId, Guid ExecutionId, Guid OperationId);
 }
+
+public sealed record ProviderGoalLease(Guid Token, bool ReconciliationOnly);
 
 public sealed record ProviderBackedAgentOptions(
     string AgentId,
     AegisAgentRole Role,
     string ProviderId,
     string ModelId,
-    string Instructions);
+    string Instructions)
+{
+    public ProviderGoalLease? GoalLease { get; init; }
+}
 
 public sealed class ProviderBackedAgentFactory(ProviderExecutionService executionService)
 {
@@ -731,14 +882,16 @@ public sealed class ProviderBackedAgent : IReasoningAgent
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
-        var response = await _executionService.ExecuteAsync(
+        var response = await _executionService.ExecuteAttemptAsync(
             _options.ProviderId,
             _options.ModelId,
             _options.AgentId,
             _options.Role,
             _options.Instructions,
             request,
-            cancellationToken);
+            ProviderConversationHistory.Empty,
+            cancellationToken,
+            _options.GoalLease);
         if (response.Outcome != ProviderExecutionOutcome.Completed || response.Output is null)
         {
             throw new ProviderExecutionException(

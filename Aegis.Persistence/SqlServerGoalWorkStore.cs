@@ -176,7 +176,7 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
                 SELECT TOP (1) *
                 FROM dbo.ExecutionWorkItems WITH (UPDLOCK, READPAST, ROWLOCK)
                 WHERE Status = 'Pending'
-                  AND NextAttemptAt <= @Now
+                  AND NextAttemptAt <= SYSUTCDATETIME()
                   AND Attempt < @MaximumAttempts
                 ORDER BY SubmittedAt, WorkId
             )
@@ -185,22 +185,20 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
                 Attempt = Attempt + 1,
                 LeaseToken = @LeaseToken,
                 LeaseOwner = @WorkerId,
-                LeaseUntil = @LeaseUntil
+                LeaseUntil = DATEADD(MILLISECOND, @LeaseMilliseconds, SYSUTCDATETIME())
             OUTPUT inserted.WorkId, inserted.TenantId, inserted.ExecutionId, inserted.OperationId,
                    inserted.GoalId, inserted.TaskId, inserted.SubjectId, inserted.ActorId,
                    inserted.ContentSha256, inserted.SubmittedAt, inserted.Status, inserted.Attempt,
                    inserted.LeaseToken, inserted.LeaseUntil, inserted.DispatchStartedAt,
-                   inserted.LastErrorCode;
+                   inserted.LastErrorCode, inserted.ProviderRecoveryOnly;
             """,
             connection,
             transaction))
         {
-            claimCommand.Parameters.Add("@Now", SqlDbType.DateTimeOffset).Value = DateTimeOffset.UtcNow;
             claimCommand.Parameters.Add("@MaximumAttempts", SqlDbType.Int).Value = MaximumAttempts;
             claimCommand.Parameters.Add("@LeaseToken", SqlDbType.UniqueIdentifier).Value = leaseToken;
             claimCommand.Parameters.Add("@WorkerId", SqlDbType.NVarChar, 128).Value = workerId;
-            claimCommand.Parameters.Add("@LeaseUntil", SqlDbType.DateTimeOffset).Value =
-                DateTimeOffset.UtcNow.Add(leaseDuration);
+            claimCommand.Parameters.Add("@LeaseMilliseconds", SqlDbType.Int).Value = (int)leaseDuration.TotalMilliseconds;
             await using var reader = await claimCommand.ExecuteReaderAsync(cancellationToken);
             if (await reader.ReadAsync(cancellationToken))
             {
@@ -235,7 +233,7 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
             """
             SELECT WorkId, TenantId, ExecutionId, OperationId, GoalId, TaskId, SubjectId, ActorId,
                    ContentSha256, SubmittedAt, Status, Attempt, LeaseToken, LeaseUntil,
-                   DispatchStartedAt, LastErrorCode
+                   DispatchStartedAt, LastErrorCode, ProviderRecoveryOnly
             FROM dbo.ExecutionWorkItems
             WHERE TenantId = @TenantId AND WorkId = @WorkId;
             """,
@@ -276,7 +274,8 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
             return false;
         }
 
-        await AppendGoalStatusAsync(connection, transaction, work, "DispatchStarted", DateTimeOffset.UtcNow,
+        await AppendGoalStatusAsync(connection, transaction, work,
+            work.ProviderRecoveryOnly ? "ReconciliationStarted" : "DispatchStarted", DateTimeOffset.UtcNow,
             GoalSubmissionService.StableId(work.TenantId, work.OperationId, $"dispatch-{work.Attempt}-audit"),
             cancellationToken);
         await transaction.CommitAsync(cancellationToken);
@@ -385,14 +384,21 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
             """
             UPDATE dbo.ExecutionWorkItems
             SET Status = 'Completed', CompletedAt = @CompletedAt,
-                LeaseToken = NULL, LeaseOwner = NULL, LeaseUntil = NULL
+                LeaseToken = NULL, LeaseOwner = NULL, LeaseUntil = NULL, LastErrorCode = NULL
             WHERE WorkId = @WorkId AND LeaseToken = @LeaseToken AND Status = 'Dispatching'
-              AND LeaseUntil > SYSUTCDATETIME();
+              AND LeaseUntil > SYSUTCDATETIME()
+              AND EXISTS (
+                  SELECT 1 FROM dbo.ProviderExecutions p
+                  WHERE p.TenantId = ExecutionWorkItems.TenantId AND p.ExecutionId = ExecutionWorkItems.ExecutionId
+                    AND p.OperationId = ExecutionWorkItems.OperationId AND p.GoalAttempt = ExecutionWorkItems.Attempt
+                    AND p.Status = 'Completed' AND p.ConfirmedAttempt = p.Attempt
+                    AND p.LeaseToken IS NULL AND p.OutputHash = @ResponseHash);
             """,
             connection,
             transaction))
         {
             updateCommand.Parameters.Add("@CompletedAt", SqlDbType.DateTimeOffset).Value = completedAt;
+            updateCommand.Parameters.Add("@ResponseHash", SqlDbType.Char, 64).Value = responseSha256.ToUpperInvariant();
             updateCommand.Parameters.Add("@WorkId", SqlDbType.UniqueIdentifier).Value = workId;
             updateCommand.Parameters.Add("@LeaseToken", SqlDbType.UniqueIdentifier).Value = leaseToken;
             if (await updateCommand.ExecuteNonQueryAsync(cancellationToken) != 1)
@@ -479,7 +485,14 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
             return false;
         }
 
-        var terminalStatus = uncertain ? "Uncertain" : "Failed";
+        if (work.Status == GoalWorkStatus.Dispatching &&
+            await TryScheduleProviderRecoveryAsync(connection, transaction, work, expired: false, cancellationToken))
+        {
+            await transaction.CommitAsync(cancellationToken);
+            return true;
+        }
+
+        var terminalStatus = uncertain || work.ProviderRecoveryOnly ? "Uncertain" : "Failed";
         var occurredAt = DateTimeOffset.UtcNow;
         await InsertTerminalGraphEvidenceAsync(
             connection,
@@ -545,20 +558,21 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
         }
 
         var terminal = work.Attempt >= MaximumAttempts;
+        var terminalStatus = work.ProviderRecoveryOnly ? "Uncertain" : "Failed";
         var now = DateTimeOffset.UtcNow;
         if (terminal)
         {
-            await InsertTerminalGraphEvidenceAsync(connection, transaction, work, "Failed", "AttemptLimitExceeded",
+            await InsertTerminalGraphEvidenceAsync(connection, transaction, work, terminalStatus, "AttemptLimitExceeded",
                 null, null, null, now, cancellationToken);
         }
 
-        await AppendGoalStatusAsync(connection, transaction, work, terminal ? "Failed" : "RetryPending", now,
+        await AppendGoalStatusAsync(connection, transaction, work, terminal ? terminalStatus : "RetryPending", now,
             GoalSubmissionService.StableId(work.TenantId, work.OperationId, $"release-{work.Attempt}-audit"),
             cancellationToken);
         await using var command = new SqlCommand(
             """
             UPDATE dbo.ExecutionWorkItems
-            SET Status = CASE WHEN Attempt < @MaximumAttempts THEN 'Pending' ELSE 'Failed' END,
+            SET Status = CASE WHEN Attempt < @MaximumAttempts THEN 'Pending' ELSE @TerminalStatus END,
                 NextAttemptAt = DATEADD(SECOND, @DelaySeconds, SYSUTCDATETIME()),
                 LastErrorCode = CASE WHEN Attempt < @MaximumAttempts THEN LastErrorCode ELSE 'AttemptLimitExceeded' END,
                 LeaseToken = NULL, LeaseOwner = NULL, LeaseUntil = NULL
@@ -569,6 +583,7 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
         command.Parameters.Add("@WorkId", SqlDbType.UniqueIdentifier).Value = workId;
         command.Parameters.Add("@LeaseToken", SqlDbType.UniqueIdentifier).Value = leaseToken;
         command.Parameters.Add("@MaximumAttempts", SqlDbType.Int).Value = MaximumAttempts;
+        command.Parameters.Add("@TerminalStatus", SqlDbType.VarChar, 16).Value = terminalStatus;
         command.Parameters.Add("@DelaySeconds", SqlDbType.Int).Value = RetryDelaySeconds(work.Attempt);
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
         {
@@ -587,7 +602,7 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
             """
             SELECT TOP (1) WorkId, TenantId, ExecutionId, OperationId, GoalId, TaskId, SubjectId, ActorId,
                    ContentSha256, SubmittedAt, Status, Attempt, LeaseToken, LeaseUntil,
-                   DispatchStartedAt, LastErrorCode
+                   DispatchStartedAt, LastErrorCode, ProviderRecoveryOnly
             FROM dbo.ExecutionWorkItems WITH (UPDLOCK, READPAST, ROWLOCK)
             WHERE Status IN ('Leased', 'Dispatching') AND LeaseUntil <= SYSUTCDATETIME()
             ORDER BY LeaseUntil, WorkId;
@@ -602,10 +617,17 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
             return;
         }
 
-        var uncertain = work.DispatchStartedAt is not null;
-        var terminal = uncertain || work.Attempt >= MaximumAttempts;
+        var dispatched = work.DispatchStartedAt is not null;
+        if (dispatched &&
+            await TryScheduleProviderRecoveryAsync(connection, transaction, work, expired: true, cancellationToken))
+        {
+            return;
+        }
+
+        var terminal = dispatched || work.Attempt >= MaximumAttempts;
+        var uncertain = dispatched || (terminal && work.ProviderRecoveryOnly);
         var status = uncertain ? "Uncertain" : terminal ? "Failed" : "RetryPending";
-        var error = uncertain ? "LeaseExpiredAfterDispatchStart" : terminal ? "AttemptLimitExceeded" : null;
+        var error = dispatched ? "LeaseExpiredAfterDispatchStart" : terminal ? "AttemptLimitExceeded" : null;
         var now = DateTimeOffset.UtcNow;
         if (terminal)
         {
@@ -624,7 +646,7 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
                     THEN DATEADD(SECOND, @DelaySeconds, SYSUTCDATETIME())
                     ELSE NextAttemptAt END,
                 LeaseToken = NULL, LeaseOwner = NULL, LeaseUntil = NULL
-            WHERE WorkId = @WorkId AND LeaseToken = @LeaseToken;
+            WHERE WorkId = @WorkId AND LeaseToken = @LeaseToken AND LeaseUntil <= SYSUTCDATETIME();
             """, connection, transaction);
         update.Parameters.Add("@Status", SqlDbType.VarChar, 16).Value = terminal ? status : "Pending";
         update.Parameters.Add("@ErrorCode", SqlDbType.VarChar, 128).Value = (object?)error ?? DBNull.Value;
@@ -638,6 +660,68 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
         }
     }
 
+    private static async Task<bool> TryScheduleProviderRecoveryAsync(
+        SqlConnection connection, SqlTransaction transaction, GoalWorkItem work, bool expired,
+        CancellationToken cancellationToken)
+    {
+        // Retire this attempt's provider fence in the same transaction as the queue transition.
+        // Never infer non-delivery from an absent row (including work started before migration).
+        await using var command = new SqlCommand(
+            """
+            UPDATE p
+            SET Status = CASE p.Status WHEN 'NotStarted' THEN 'Rejected'
+                                       WHEN 'Dispatching' THEN 'Uncertain' ELSE p.Status END,
+                LeaseToken = NULL, LeaseUntil = NULL, UpdatedAt = SYSUTCDATETIME()
+            OUTPUT inserted.Status, inserted.CanReconcile
+            FROM dbo.ProviderExecutions p
+            JOIN dbo.ExecutionWorkItems w ON w.TenantId = p.TenantId AND w.ExecutionId = p.ExecutionId
+                AND w.OperationId = p.OperationId AND w.Attempt = p.GoalAttempt
+            WHERE w.WorkId = @WorkId AND w.Status = 'Dispatching' AND w.LeaseToken = @LeaseToken;
+            """, connection, transaction);
+        command.Parameters.Add("@WorkId", SqlDbType.UniqueIdentifier).Value = work.WorkId;
+        command.Parameters.Add("@LeaseToken", SqlDbType.UniqueIdentifier).Value = work.LeaseToken;
+        bool lookup;
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+        {
+            if (!await reader.ReadAsync(cancellationToken) || work.Attempt >= MaximumAttempts)
+            {
+                return false;
+            }
+
+            lookup = reader.GetString(0) != "Rejected";
+            if (lookup && (!reader.GetBoolean(1) || (work.ProviderRecoveryOnly && !expired)))
+            {
+                return false;
+            }
+        }
+
+        var status = lookup ? "ReconciliationPending" : "ProviderRejected";
+        await AppendGoalStatusAsync(connection, transaction, work, status, DateTimeOffset.UtcNow,
+            GoalSubmissionService.StableId(work.TenantId, work.OperationId, $"provider-recovery-{work.Attempt}-audit"),
+            cancellationToken);
+        await using var update = new SqlCommand(
+            """
+            UPDATE dbo.ExecutionWorkItems
+            SET Status = 'Pending', ProviderRecoveryOnly = @Lookup, LastErrorCode = @Status,
+                DispatchStartedAt = NULL, LeaseToken = NULL, LeaseOwner = NULL, LeaseUntil = NULL,
+                NextAttemptAt = DATEADD(SECOND, @DelaySeconds, SYSUTCDATETIME())
+            WHERE WorkId = @WorkId AND LeaseToken = @LeaseToken AND Status = 'Dispatching'
+              AND ((@Expired = 1 AND LeaseUntil <= SYSUTCDATETIME()) OR (@Expired = 0 AND LeaseUntil > SYSUTCDATETIME()));
+            """, connection, transaction);
+        update.Parameters.Add("@WorkId", SqlDbType.UniqueIdentifier).Value = work.WorkId;
+        update.Parameters.Add("@LeaseToken", SqlDbType.UniqueIdentifier).Value = work.LeaseToken;
+        update.Parameters.Add("@Lookup", SqlDbType.Bit).Value = lookup;
+        update.Parameters.Add("@Expired", SqlDbType.Bit).Value = expired;
+        update.Parameters.Add("@Status", SqlDbType.VarChar, 128).Value = status;
+        update.Parameters.Add("@DelaySeconds", SqlDbType.Int).Value = RetryDelaySeconds(work.Attempt);
+        if (await update.ExecuteNonQueryAsync(cancellationToken) != 1)
+        {
+            throw new InvalidOperationException("The goal work lease changed during provider recovery.");
+        }
+
+        return true;
+    }
+
     private static async Task<GoalWorkItem?> FindByOperationAsync(
         SqlConnection connection,
         SqlTransaction transaction,
@@ -649,7 +733,7 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
             """
             SELECT WorkId, TenantId, ExecutionId, OperationId, GoalId, TaskId, SubjectId, ActorId,
                    ContentSha256, SubmittedAt, Status, Attempt, LeaseToken, LeaseUntil,
-                   DispatchStartedAt, LastErrorCode
+                   DispatchStartedAt, LastErrorCode, ProviderRecoveryOnly
             FROM dbo.ExecutionWorkItems WITH (UPDLOCK, HOLDLOCK)
             WHERE TenantId = @TenantId AND OperationId = @OperationId;
             """,
@@ -673,7 +757,7 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
             """
             SELECT WorkId, TenantId, ExecutionId, OperationId, GoalId, TaskId, SubjectId, ActorId,
                    ContentSha256, SubmittedAt, Status, Attempt, LeaseToken, LeaseUntil,
-                   DispatchStartedAt, LastErrorCode
+                   DispatchStartedAt, LastErrorCode, ProviderRecoveryOnly
             FROM dbo.ExecutionWorkItems WITH (UPDLOCK, HOLDLOCK)
             WHERE WorkId = @WorkId AND LeaseToken = @LeaseToken AND LeaseUntil > SYSUTCDATETIME()
               AND Status IN ('Leased', 'Dispatching')
@@ -1112,7 +1196,8 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
             reader.IsDBNull(12) ? null : reader.GetGuid(12),
             reader.IsDBNull(13) ? null : reader.GetFieldValue<DateTimeOffset>(13),
             reader.IsDBNull(14) ? null : reader.GetFieldValue<DateTimeOffset>(14),
-            reader.IsDBNull(15) ? null : reader.GetString(15));
+            reader.IsDBNull(15) ? null : reader.GetString(15),
+            reader.GetBoolean(16));
 
     private static int RetryDelaySeconds(int attempt) =>
         (int)Math.Clamp(Math.Max(attempt, 1) * 5L, 5, 300);

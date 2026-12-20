@@ -439,11 +439,67 @@ public sealed class ProviderFrameworkTests
         Assert.Equal(ProviderCostKnowledge.Unknown, ProviderCost.Unknown.Knowledge);
     }
 
+    [Theory]
+    [InlineData("missing")]
+    [InlineData("refused")]
+    [InlineData("tenant")]
+    [InlineData("execution")]
+    [InlineData("operation")]
+    [InlineData("model")]
+    [InlineData("provider")]
+    [InlineData("digest")]
+    public async Task UnconfirmedLookupNeverBecomesPermissionToExecute(string mismatch)
+    {
+        var ledger = new RecordingLedger(lookup: true, pinnedHash: mismatch == "digest" ? new string('A', 64) : null);
+        var provider = new LookupProvider(mismatch);
+        var fixture = await CreateFixture(ledger: ledger, executionProvider: provider);
+        var failure = await Assert.ThrowsAsync<ProviderExecutionException>(() => InvokeAsync(fixture));
+        Assert.Equal(ProviderExecutionOutcome.Uncertain, failure.Outcome);
+        Assert.Equal(ProviderExecutionOutcome.Uncertain, ledger.Terminal);
+        Assert.Equal(1, provider.LookupCount);
+        Assert.Equal(0, provider.RequestCount);
+    }
+
+    [Theory]
+    [InlineData(AuditEventKind.Model)]
+    [InlineData(AuditEventKind.Agent)]
+    public async Task EnclosingTerminalAuditFailurePreventsDurableCompletion(AuditEventKind kind)
+    {
+        var ledger = new RecordingLedger();
+        var fixture = await CreateFixture(ledger: ledger,
+            auditStore: new FailProviderCompletionAuditStore(new InMemoryAuditEventStore(), kind));
+
+        var failure = await Assert.ThrowsAsync<ProviderExecutionException>(() => InvokeAsync(fixture));
+        Assert.Equal(ProviderExecutionOutcome.Uncertain, failure.Outcome);
+        Assert.Equal(ProviderExecutionOutcome.Uncertain, ledger.Terminal);
+        Assert.False(ledger.CanReconcile); // Advertising idempotency alone is not a retrieval contract.
+        Assert.Equal(1, fixture.Provider.RequestCount);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task LostProviderFencePreventsSubmissionOrWithholdsCompletedOutput(bool started)
+    {
+        var ledger = new RecordingLedger(started: started, finished: false);
+        var fixture = await CreateFixture(ledger: ledger);
+        var failure = await Assert.ThrowsAsync<ProviderExecutionException>(() => InvokeAsync(fixture));
+        Assert.Equal(ProviderExecutionOutcome.Uncertain, failure.Outcome);
+        Assert.Equal(started ? 1 : 0, fixture.Provider.RequestCount);
+    }
+
+    private static Task<AgentInvocationResult> InvokeAsync(Fixture fixture) =>
+        fixture.AgentFactory.Create(new ProviderBackedAgentOptions("report-agent", AegisAgentRole.Conversation,
+            "test-provider", "test-model", "Instructions")).InvokeAsync(new AgentInvocationRequest(
+            fixture.Scope.TenantId, fixture.Scope.ExecutionId, Guid.NewGuid(), "sensitive input")).AsTask();
+
     private static async Task<Fixture> CreateFixture(
         bool allowModel = true,
         IAuditEventStore? auditStore = null,
         IDataContextProvider? dataContextProvider = null,
-        int? delegationDepth = null)
+        int? delegationDepth = null,
+        IProviderExecutionLedger? ledger = null,
+        TestExecutionProvider? executionProvider = null)
     {
         var tenantId = Guid.NewGuid();
         var providerId = "test-provider";
@@ -509,7 +565,7 @@ public sealed class ProviderFrameworkTests
                 ]),
             new ExecutionGraphAuthorisationAuditSink(new InMemoryExecutionGraph(), eventStore));
         var operationExecutor = new GovernedOperationExecutor(authorisationService, eventStore);
-        var provider = new TestExecutionProvider();
+        var provider = executionProvider ?? new TestExecutionProvider();
         var registry = new ProviderRegistry([provider]);
         var executionService = new ProviderExecutionService(
             registry,
@@ -517,7 +573,8 @@ public sealed class ProviderFrameworkTests
             operationExecutor,
             eventStore,
             dataContextProvider,
-            delegationDepth.HasValue ? new ProviderAgentDelegation(scopeManager) : null);
+            delegationDepth.HasValue ? new ProviderAgentDelegation(scopeManager) : null,
+            ledger);
 
         return new Fixture(
             scope,
@@ -532,7 +589,60 @@ public sealed class ProviderFrameworkTests
         TestExecutionProvider Provider,
         ProviderBackedAgentFactory AgentFactory);
 
-    private sealed class TestExecutionProvider : IExecutionProvider
+    private sealed class RecordingLedger(
+        bool lookup = false, string? pinnedHash = null, bool started = true, bool finished = true) : IProviderExecutionLedger
+    {
+        public bool CanReconcile { get; private set; }
+        public ProviderExecutionOutcome? Terminal { get; private set; }
+
+        public ValueTask<ProviderExecutionClaim?> ClaimAsync(
+            ProviderOperationKey key, string requestHash, bool canReconcile, Guid? goalLeaseToken,
+            bool allowRejectedRetry = true, CancellationToken cancellationToken = default)
+        {
+            CanReconcile = canReconcile;
+            Assert.True(AuditEventIntegrity.IsHash(requestHash));
+            return ValueTask.FromResult<ProviderExecutionClaim?>(
+                new(key, Guid.NewGuid(), goalLeaseToken, lookup ? 2 : 1, lookup, pinnedHash));
+        }
+
+        public ValueTask<bool> MarkStartedAsync(ProviderExecutionClaim claim, CancellationToken cancellationToken = default) =>
+            ValueTask.FromResult(started);
+
+        public ValueTask<bool> FinishAsync(
+            ProviderExecutionClaim claim, ProviderExecutionOutcome outcome, string? outputHash,
+            CancellationToken cancellationToken = default)
+        {
+            Terminal = outcome;
+            return ValueTask.FromResult(finished);
+        }
+    }
+
+    private sealed class LookupProvider(string mismatch) : TestExecutionProvider, IProviderOperationReconciler
+    {
+        public int LookupCount { get; private set; }
+        public string RecoveryNamespace => "fixture";
+
+        public ValueTask<ProviderOperationResult?> RetrieveAsync(
+            ProviderOperationKey key, string modelId, CancellationToken cancellationToken = default)
+        {
+            LookupCount++;
+            var response = mismatch == "refused"
+                ? new ProviderExecutionResponse(key.OperationId, ProviderId, ProviderExecutionOutcome.Rejected,
+                    ProviderCost.Unknown, errorCode: OpenAiCompatibleProvider.ProviderAuthenticationRejectedErrorCode)
+                : new ProviderExecutionResponse(mismatch == "operation" ? Guid.NewGuid() : key.OperationId,
+                    mismatch == "provider" ? "another" : ProviderId, ProviderExecutionOutcome.Completed,
+                    ProviderCost.Unknown, "retrieved output");
+            return ValueTask.FromResult<ProviderOperationResult?>(mismatch == "missing" ? null : new(
+                mismatch switch
+                {
+                    "tenant" => key with { TenantId = Guid.NewGuid() },
+                    "execution" => key with { ExecutionId = Guid.NewGuid() },
+                    _ => key
+                }, mismatch == "model" ? "another" : modelId, response));
+        }
+    }
+
+    private class TestExecutionProvider : IExecutionProvider
     {
         public string ProviderId => "test-provider";
         public ProviderCapabilities Capabilities { get; } = new(
@@ -629,7 +739,8 @@ public sealed class ProviderFrameworkTests
             inner.GetExecutionEventsAsync(tenantId, executionId, cancellationToken);
     }
 
-    private sealed class FailProviderCompletionAuditStore(IAuditEventStore inner) : IAuditEventStore
+    private sealed class FailProviderCompletionAuditStore(
+        IAuditEventStore inner, AuditEventKind kind = AuditEventKind.Provider) : IAuditEventStore
     {
         private bool _failed;
 
@@ -638,7 +749,7 @@ public sealed class ProviderFrameworkTests
             CancellationToken cancellationToken = default)
         {
             if (!_failed &&
-                auditEvent.Kind == AuditEventKind.Provider &&
+                auditEvent.Kind == kind &&
                 auditEvent.Phase == AuditEventPhase.Completed)
             {
                 _failed = true;
