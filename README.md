@@ -13,7 +13,7 @@ The solution targets .NET 11 (`net11.0`) and keeps application hosts at the oute
 - **Hosts:** `Aegis.Api`, `Aegis.Web`
 - **Tests:** `Aegis.UnitTests`, `Aegis.IntegrationTests`, `Aegis.ArchitectureTests`
 
-The solution includes an Orleans execution-runtime foundation with SQL-backed grain state, membership and reminders, plus a governed Microsoft Agent Framework adapter. MCP servers and data-source connectors remain extension points.
+The solution includes an Orleans execution-runtime foundation with SQL-backed grain state, membership and reminders, plus a governed Microsoft Agent Framework adapter. Remote MCP servers can be registered explicitly behind the governed MCP registry; no MCP server or further data-source connector is configured by default.
 
 ## Goal execution work in progress
 
@@ -122,7 +122,7 @@ An ungranted capability throws `AuthorisationDeniedException` after writing the 
 
 `GovernanceDataAuthorisation` is the Data Context authorisation adapter and evaluates assets and fields individually through the same policy service, using the host-provided current execution scope rather than rebuilding a broader root grant from tenant/subject identifiers. A missing or mismatched current scope becomes an unauthenticated, audited denial. Data-source resource boundaries use an unambiguous length-prefixed key containing source kind, connector ID and source ID. `ExecutionGraphAuthorisationAuditSink` first appends a general `Governance` event to `IAuditEventStore`, then writes one `PolicyDecision` node for every Allow or Deny and links it from a supplied execution node with `GovernedBy` where that relationship is valid. Audit writes are awaited before an operation can proceed; sink failure blocks the operation. Graph durability depends on the configured `IExecutionGraph` implementation: the SQL Server graph persists its own append/audit/outbox writes, while the in-memory graph is volatile. A graph node and its optional `GovernedBy` edge are separate writes, so a link failure can leave an orphaned graph decision even though the general decision event is persisted.
 
-Only the static in-process policy engine and SQL-backed execution-graph audit sink are implemented. The API has a configuration-based identity and grant foundation, but the goal execution path remains disabled and is not production-verified. Database policy, OPA, OpenFGA and AWS Cedar adapters and concrete MCP runtimes remain unimplemented. Hosts must bind trusted identity and scope providers and route every available side-effecting call through the governed executor; they must not treat caller-supplied tenant or subject strings as authenticated identity.
+Only the static in-process policy engine and SQL-backed execution-graph audit sink are implemented. The API has a configuration-based identity and grant foundation, but the goal execution path remains disabled and is not production-verified. Database policy, OPA, OpenFGA and AWS Cedar adapters remain unimplemented, and no MCP server (local or remote) is configured by default. Hosts must bind trusted identity and scope providers and route every available side-effecting call through the governed executor; they must not treat caller-supplied tenant or subject strings as authenticated identity.
 
 ## Observability and replay
 
@@ -266,8 +266,97 @@ The user and assistant turns are recorded once, only after a completed response.
 
 `Aegis.Mcp` provides `IMcpRegistry`, `IMcpServer`, `IMcpTool`, `McpCapability` and `McpExecutionContext`. Hosts register trusted server adapters in dependency injection before calling `AddAegisMcp()`. Discovery returns server and capability descriptors only; agent-facing callers receive no tool implementation or direct invocation delegate. Server and tool names, descriptions and schemas are untrusted metadata.
 
-Discovery and invocation require an authenticated current execution scope and a trusted ambient `AgentIdentity` whose tenant and subject match that scope. Invocation checks agent authorisation, the exact MCP server and the fully qualified `serverId/toolId` capability before dispatch. MCP start evidence is persisted before the tool handler runs; completion or failure evidence records identifiers and outcome codes only, never raw arguments, results, descriptions or payload hashes. A failed mandatory start audit prevents dispatch. If the handler may have run but its result or terminal audit is uncertain, the registry reports an uncertain outcome and does not retry.
+Discovery and invocation require an authenticated current execution scope and a trusted ambient `AgentIdentity` whose tenant and subject match that scope. Invocation checks agent authorisation, the exact MCP server and the fully qualified `serverId/toolId` capability before dispatch. A delegated agent scope passes the agent check only when its delegation lists the agent as an allowed child and depth remains. MCP start evidence is persisted before the tool handler runs. Start, completion and failure evidence records identifiers, an outcome code and upper-case SHA-256 digests of the serialised arguments (and, on completion, the result); raw arguments, results and descriptions are never stored. A failed mandatory start audit prevents dispatch. A tool may report its own definite (`Failed`) or `Uncertain` outcome; any other failure after dispatch, or an uncertain result or terminal audit, is reported as uncertain and is not retried. The operation ID is for audit correlation, not deduplication, and cannot guarantee exactly-once external effects.
 
-This is a local adapter registry, not a remote MCP client: no network transport, server authentication, remote discovery, credential handling or MCP protocol implementation is included. No MCP servers are registered by default. Hosts must supply a trusted identity accessor, trusted scope resolution, explicit authorisation policy, governed-operation executor and durable audit store; the API wiring alone does not enable calls. The operation ID is for audit correlation, not deduplication, and cannot guarantee exactly-once external effects.
+### Execution-graph provenance
 
-MCP invocations are written to the audit stream, but the registry does not yet append corresponding `ToolInvocation` nodes or provenance relationships to the execution graph. Tool results are returned as untrusted JSON; they are not classified, projected through the Data Context Layer or recorded as provenance-bearing graph facts. No Agent Framework MCP tool adapter is wired, so agents cannot invoke these tools through the agent factory by default. Hosts that connect these components must preserve the same governance boundary and avoid treating MCP output as trusted context.
+From API 1.0.12, `AddAegisMcp()` passes any registered `IExecutionGraph` to the registry. Each invocation then appends a `ToolInvocation` node (`MCP tools.call`) before authorisation. The node carries the execution, operation, scope, agent, server and tool identifiers and `requestSha256`. The governed executor links the agent, server and tool policy decisions, including denials, to it with `GovernedBy` edges. A terminal `Evidence` node (`MCP tool result`) with a `GeneratedBy` edge to the invocation records the outcome code, the request digest, the response digest on success and `trust=untrusted`. Callers may pass `invokingNodeId` to add an `Invoked` edge from an `Agent`, `Task` or `ToolInvocation` node. That node must belong to the current tenant and, when it has an `executionId` attribute, to the current execution; passing one without a graph is rejected. If the graph rejects the invocation node, nothing is dispatched. If the result node cannot be written after dispatch, the call fails as `Uncertain` with `ProvenanceIncomplete` once the terminal audit is written. Digests are unsalted SHA-256: they support integrity checks and correlation, but low-entropy arguments could be guessed from them.
+
+### Remote MCP servers
+
+`RemoteMcpServer` adapts one explicitly registered remote server to `IMcpServer`, so every remote call passes through the same registry authorisation, audit and provenance path. The operator declares each tool with a pinned input schema. Aegis never calls `tools/list`, so a server cannot add tools, rename them or relax their schemas. Schemas must use the enforceable subset: `type`, `properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, length/item/property counts, numeric bounds, annotations and `x-mcp-header`. `$ref`, composition, conditionals, patterns, duplicate keywords and unknown keywords are rejected at registration rather than ignored. Arguments are validated before anything is sent; a violation fails definitely with `ArgumentsRejected.<reason>`.
+
+`McpHttpTransport` implements the Streamable HTTP transport. The default protocol revision is `2026-07-28`: stateless, with request `_meta`, `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers, and `x-mcp-header` arguments mirrored into `Mcp-Param-*` headers, using the base64 sentinel for values that are not plain visible ASCII. A server may instead be configured for `2025-11-25` or `2025-06-18`, which use a fresh session per call: `initialize`, `notifications/initialized`, `tools/call`, then a best-effort `DELETE`. There is no automatic version probing or downgrade, and a server that negotiates another revision fails with `ProtocolVersionUnsupported` before the tool is called. Requests carry only the tool name, arguments and protocol metadata. No tenant, subject, agent, execution or operation identifier is sent.
+
+Endpoint and network controls:
+
+- Endpoints must be absolute `https` URLs without user information, query string or fragment. `localhost` names and non-public IP literals are rejected at registration.
+- Each new connection re-checks the registered host and port and resolves DNS itself. Every resolved address must be permitted, which defends against DNS rebinding.
+- Loopback, unspecified, link-local, multicast, documentation, benchmarking, 6to4, Teredo, NAT64 and IPv4-compatible addresses are always denied, as are IPv4-mapped forms of them and the cloud metadata addresses `169.254.169.254`, `100.100.100.200` and `fd00:ec2::254`. RFC 1918, shared-address (`100.64.0.0/10`) and unique-local IPv6 ranges require `AllowPrivateNetwork: true`.
+- Redirects are never followed (`3xx` gives `RedirectRejected`). Proxies, cookies and automatic decompression are disabled, and TLS uses default certificate validation.
+- Credentials are resolved for every request from `CredentialReference`, a configuration or secret-store key. They are sent only as `Authorization: Bearer` or a configured non-reserved header (`AuthMode: Header`), never in the URL. Values with control or non-ASCII characters are rejected before sending.
+- Responses must be `application/json` or `text/event-stream`, uncompressed, and within `MaximumResponseBytes` (default 1 MiB, maximum 4 MiB). `TimeoutSeconds` is 1-300 (default 30).
+
+Remote output is untrusted. The registry returns only a projection:
+
+```json
+{"trust":"untrusted","serverId":"…","toolId":"…","isError":false,"content":[{"type":"text","text":"…"}],"structuredContent":{},"omittedContentCount":0}
+```
+
+Non-text content, annotations and `_meta` are dropped and counted, with at most 256 text items. JSON-RPC envelopes are checked strictly:
+
+- the ID must match;
+- exactly one of `result` and `error` must be present;
+- duplicate properties and batches are rejected;
+- notifications are ignored;
+- server-initiated requests (for example sampling or elicitation) are refused.
+
+Outcomes are classified as follows:
+
+| Outcome | Causes |
+| --- | --- |
+| `Failed` | Failures before `tools/call` is sent, rejected requests (4xx or redirect) and JSON-RPC errors (`RemoteError<code>`) |
+| `Uncertain` | Timeouts, 5xx responses, interrupted or malformed responses and `input_required` results; these must not be retried automatically |
+
+Exception messages and codes never contain credentials, payloads or response text.
+
+`AddAegisRemoteMcp` composes servers from `Aegis:Mcp:RemoteServers`. Nothing is registered when the section is absent:
+
+```json
+{
+  "Aegis": {
+    "Mcp": {
+      "RemoteServers": [
+        {
+          "ServerId": "example-remote",
+          "Name": "Example remote MCP server",
+          "Description": "Operator-registered remote tools.",
+          "Endpoint": "https://mcp.example.test/mcp",
+          "ProtocolVersion": "2026-07-28",
+          "AuthMode": "Bearer",
+          "CredentialReference": "McpSecrets:ExampleRemote",
+          "TimeoutSeconds": 30,
+          "MaximumResponseBytes": 1048576,
+          "Tools": [
+            {
+              "ToolId": "search",
+              "Name": "Search",
+              "Description": "Searches the remote index.",
+              "InputSchema": "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"maxLength\":256}},\"required\":[\"query\"],\"additionalProperties\":false}"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
+```
+
+Supply `InputSchema` as a single-line JSON string. Startup fails for any of the following, and it makes no network call:
+
+- unknown keys, such as an inline `ApiKey`;
+- an unresolved credential reference;
+- a duplicate server ID;
+- an unsafe endpoint;
+- an unsupported schema or protocol revision.
+
+Calls also require `UseMcpServer` and `InvokeTool` (`serverId/toolId`) grants. No remote server, endpoint or credential is configured by default.
+
+Not yet supported:
+
+- An Agent Framework MCP tool adapter. Agents cannot reach these tools through the agent factory, which accepts only local `AIFunction` tools.
+- `tools/list` drift detection.
+- MCP resources, prompts, sampling, elicitation and multi-round-trip input.
+- OAuth authorisation flows.
+
+Hosts must still supply trusted identity, scope resolution, explicit policy and durable audit, and must not treat MCP output as trusted context. The tests use an in-process fake transport, stub HTTP handlers and a fake DNS resolver; no live MCP server has been exercised. With them, the serial suite against four fresh local databases passed 304 unit, 103 integration and 3 architecture tests, with two standalone restart helpers skipped.

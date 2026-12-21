@@ -1,6 +1,8 @@
+using System.Security.Cryptography;
 using System.Text.Json;
 using Aegis.Agents;
 using Aegis.Audit;
+using Aegis.ExecutionGraph;
 using Aegis.Governance;
 
 namespace Aegis.Mcp;
@@ -19,6 +21,7 @@ public sealed class McpRegistry : IMcpRegistry
     private readonly IToolAuthorisation _toolAuthorisation;
     private readonly IGovernedOperationExecutor _operationExecutor;
     private readonly IAuditEventStore _auditEventStore;
+    private readonly IExecutionGraph? _executionGraph;
 
     public McpRegistry(
         IEnumerable<IMcpServer> servers,
@@ -28,9 +31,11 @@ public sealed class McpRegistry : IMcpRegistry
         IMcpServerAuthorisation serverAuthorisation,
         IToolAuthorisation toolAuthorisation,
         IGovernedOperationExecutor operationExecutor,
-        IAuditEventStore auditEventStore)
+        IAuditEventStore auditEventStore,
+        IExecutionGraph? executionGraph = null)
     {
         ArgumentNullException.ThrowIfNull(servers);
+        _executionGraph = executionGraph;
         _scopeAccessor = scopeAccessor ?? throw new ArgumentNullException(nameof(scopeAccessor));
         _agentIdentityAccessor = agentIdentityAccessor ?? throw new ArgumentNullException(nameof(agentIdentityAccessor));
         _agentAuthorisation = agentAuthorisation ?? throw new ArgumentNullException(nameof(agentAuthorisation));
@@ -222,6 +227,7 @@ public sealed class McpRegistry : IMcpRegistry
         string toolId,
         JsonElement arguments,
         Guid? operationId = null,
+        Guid? invokingNodeId = null,
         CancellationToken cancellationToken = default)
     {
         McpValidation.Identifier(serverId, nameof(serverId), 64);
@@ -229,6 +235,16 @@ public sealed class McpRegistry : IMcpRegistry
         if (operationId == Guid.Empty)
         {
             throw new ArgumentException("MCP operation identifiers must not be empty.", nameof(operationId));
+        }
+
+        if (invokingNodeId == Guid.Empty)
+        {
+            throw new ArgumentException("Invoking execution node identifiers must not be empty.", nameof(invokingNodeId));
+        }
+
+        if (invokingNodeId is not null && _executionGraph is null)
+        {
+            throw new InvalidOperationException("Linking an MCP invocation to an execution node requires an execution graph.");
         }
 
         if (arguments.ValueKind != JsonValueKind.Object)
@@ -242,9 +258,19 @@ public sealed class McpRegistry : IMcpRegistry
             throw new ArgumentException("MCP tool arguments exceed the supported size.", nameof(arguments));
         }
 
+        var requestHash = Sha256(serializedArguments);
         cancellationToken.ThrowIfCancellationRequested();
         var (scope, agent) = await GetTrustedContextAsync(cancellationToken);
         var selectedOperationId = operationId ?? Guid.NewGuid();
+        var invocationNodeId = await RecordInvocationAsync(
+            scope,
+            agent,
+            serverId,
+            toolId,
+            selectedOperationId,
+            requestHash,
+            invokingNodeId,
+            cancellationToken);
         var invocationStarted = false;
 
         try
@@ -271,11 +297,16 @@ public sealed class McpRegistry : IMcpRegistry
                                 registeredTool.Tool,
                                 context,
                                 arguments.Clone(),
+                                requestHash,
+                                invocationNodeId,
                                 () => invocationStarted = true,
                                 toolToken);
                         },
+                        executionNodeId: invocationNodeId,
                         cancellationToken: serverToken),
+                    executionNodeId: invocationNodeId,
                     cancellationToken: agentToken),
+                executionNodeId: invocationNodeId,
                 cancellationToken: cancellationToken);
         }
         catch (McpToolInvocationException)
@@ -299,12 +330,15 @@ public sealed class McpRegistry : IMcpRegistry
         IMcpTool tool,
         McpExecutionContext context,
         JsonElement arguments,
+        string requestHash,
+        Guid? invocationNodeId,
         Action markInvocationStarted,
         CancellationToken cancellationToken)
     {
-        var startEvent = CreateAuditEvent(context, AuditEventPhase.Started, null);
+        var startEvent = CreateAuditEvent(context, AuditEventPhase.Started, null, requestHash);
         await _auditEventStore.AppendAsync(startEvent, CancellationToken.None);
         var invocationStarted = false;
+        var resultRecorded = false;
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -317,18 +351,43 @@ public sealed class McpRegistry : IMcpRegistry
                 throw new InvalidOperationException("The MCP tool result exceeds the supported size.");
             }
 
+            var responseHash = Sha256(serializedResponse);
+            await RecordResultAsync(context, invocationNodeId, "Completed", requestHash, responseHash);
+            resultRecorded = true;
             await _auditEventStore.AppendAsync(
-                CreateAuditEvent(context, AuditEventPhase.Completed, "Completed"),
+                CreateAuditEvent(context, AuditEventPhase.Completed, "Completed", requestHash, responseHash),
                 CancellationToken.None);
             return response.Clone();
         }
         catch (Exception exception)
         {
-            var outcome = invocationStarted ? "Uncertain" : "NotSubmitted";
+            // A tool may report its own definite or uncertain outcome; anything else after dispatch is uncertain.
+            var toolFailure = exception is McpToolInvocationException failure &&
+                              failure.OperationId == context.OperationId &&
+                              StringComparer.Ordinal.Equals(failure.ServerId, context.ServerId) &&
+                              StringComparer.Ordinal.Equals(failure.ToolId, context.ToolId)
+                ? failure
+                : null;
+            var outcome = toolFailure is not null
+                ? $"{toolFailure.Outcome}.{toolFailure.ErrorCode}"
+                : invocationStarted ? "Uncertain" : "NotSubmitted";
+            Exception? provenanceException = null;
+            if (!resultRecorded)
+            {
+                try
+                {
+                    await RecordResultAsync(context, invocationNodeId, outcome, requestHash, null);
+                }
+                catch (Exception recordException)
+                {
+                    provenanceException = recordException;
+                }
+            }
+
             try
             {
                 await _auditEventStore.AppendAsync(
-                    CreateAuditEvent(context, AuditEventPhase.Failed, outcome),
+                    CreateAuditEvent(context, AuditEventPhase.Failed, outcome, requestHash),
                     CancellationToken.None);
             }
             catch (Exception auditException)
@@ -351,7 +410,19 @@ public sealed class McpRegistry : IMcpRegistry
                     new AggregateException(exception, auditException));
             }
 
-            if (exception is OperationCanceledException)
+            if (provenanceException is not null)
+            {
+                throw new McpToolInvocationException(
+                    context.OperationId,
+                    context.ServerId,
+                    context.ToolId,
+                    McpToolOutcome.Uncertain,
+                    "ProvenanceIncomplete",
+                    "The MCP invocation outcome could not be recorded in the execution graph; do not retry automatically.",
+                    new AggregateException(exception, provenanceException));
+            }
+
+            if (exception is OperationCanceledException || toolFailure is not null)
             {
                 throw;
             }
@@ -365,6 +436,102 @@ public sealed class McpRegistry : IMcpRegistry
                 "The MCP tool may have produced an external effect; do not retry automatically.",
                 exception);
         }
+    }
+
+    /// <summary>
+    /// Records the invocation as a tenant-scoped ToolInvocation node before any authorisation, so that
+    /// policy decisions link to it through GovernedBy edges. Only identifiers and a request digest are
+    /// stored; arguments, prompts and credentials never enter the graph.
+    /// </summary>
+    private async ValueTask<Guid?> RecordInvocationAsync(
+        ExecutionScope scope,
+        AgentIdentity agent,
+        string serverId,
+        string toolId,
+        Guid operationId,
+        string requestHash,
+        Guid? invokingNodeId,
+        CancellationToken cancellationToken)
+    {
+        if (_executionGraph is null)
+        {
+            return null;
+        }
+
+        if (invokingNodeId is { } parentId)
+        {
+            var parent = await _executionGraph.GetNodeAsync(scope.TenantId, parentId, cancellationToken);
+            if (parent is null ||
+                parent.Type is not (ExecutionNodeType.Agent or ExecutionNodeType.Task or ExecutionNodeType.ToolInvocation) ||
+                parent.Attributes.TryGetValue("executionId", out var parentExecution) &&
+                !(Guid.TryParse(parentExecution, out var parentExecutionId) && parentExecutionId == scope.ExecutionId))
+            {
+                throw new InvalidOperationException(
+                    "The invoking execution node must be an agent, task or tool invocation in the current tenant and execution.");
+            }
+        }
+
+        var node = ExecutionNode.Create(
+            scope.TenantId,
+            ExecutionNodeType.ToolInvocation,
+            "MCP tools.call",
+            new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["executionId"] = scope.ExecutionId.ToString("D"),
+                ["operationId"] = operationId.ToString("D"),
+                ["scopeId"] = scope.Id.ToString("D"),
+                ["agentId"] = agent.AgentId,
+                ["serverId"] = serverId,
+                ["toolId"] = toolId,
+                ["requestSha256"] = requestHash
+            });
+        await _executionGraph.AddNodeAsync(node, cancellationToken);
+        if (invokingNodeId is { } invokingId)
+        {
+            await _executionGraph.AddRelationshipAsync(
+                ExecutionRelationship.Create(scope.TenantId, invokingId, node.Id, ExecutionRelationshipType.Invoked),
+                cancellationToken);
+        }
+
+        return node.Id;
+    }
+
+    /// <summary>
+    /// Records the terminal outcome as an Evidence node generated by the invocation. Remote output is
+    /// represented only by its digest and is always marked untrusted.
+    /// </summary>
+    private async ValueTask RecordResultAsync(
+        McpExecutionContext context,
+        Guid? invocationNodeId,
+        string outcome,
+        string requestHash,
+        string? responseHash)
+    {
+        if (_executionGraph is null || invocationNodeId is not { } invocationId)
+        {
+            return;
+        }
+
+        var attributes = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["executionId"] = context.ExecutionId.ToString("D"),
+            ["operationId"] = context.OperationId.ToString("D"),
+            ["serverId"] = context.ServerId,
+            ["toolId"] = context.ToolId,
+            ["outcome"] = outcome,
+            ["requestSha256"] = requestHash,
+            ["trust"] = "untrusted"
+        };
+        if (responseHash is not null)
+        {
+            attributes["responseSha256"] = responseHash;
+        }
+
+        var result = ExecutionNode.Create(context.TenantId, ExecutionNodeType.Evidence, "MCP tool result", attributes);
+        await _executionGraph.AddNodeAsync(result, CancellationToken.None);
+        await _executionGraph.AddRelationshipAsync(
+            ExecutionRelationship.Create(context.TenantId, result.Id, invocationId, ExecutionRelationshipType.GeneratedBy),
+            CancellationToken.None);
     }
 
     private async ValueTask<(ExecutionScope Scope, AgentIdentity Agent)> GetTrustedContextAsync(
@@ -416,16 +583,22 @@ public sealed class McpRegistry : IMcpRegistry
     private static AuditEvent CreateAuditEvent(
         McpExecutionContext context,
         AuditEventPhase phase,
-        string? outcome) =>
+        string? outcome,
+        string requestHash,
+        string? responseHash = null) =>
         new McpEvent(
             context.ServerId,
             "tools.call",
             context.OperationId,
             phase,
+            requestHash: requestHash,
+            responseHash: responseHash,
             outcomeCode: outcome,
             agentId: context.AgentId,
             toolId: context.ToolId)
         .ToAuditEvent(context.TenantId, context.ExecutionId, context.AgentId);
+
+    private static string Sha256(ReadOnlySpan<byte> value) => Convert.ToHexString(SHA256.HashData(value));
 
     private static string QualifiedToolId(string serverId, string toolId) =>
         $"{serverId}/{toolId}";

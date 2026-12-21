@@ -24,6 +24,7 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddAegisAgentFramework();
 builder.Services.AddAegisProviderFramework();
 builder.Services.AddAegisMcp();
+builder.Services.AddAegisRemoteMcp(builder.Configuration);
 var connectionString = builder.Configuration.GetConnectionString("ExecutionGraph");
 var goalSubmissionEnabled = builder.Configuration.GetValue<bool>("Aegis:GoalSubmission:Enabled");
 

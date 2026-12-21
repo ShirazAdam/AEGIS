@@ -177,6 +177,7 @@ public interface IMcpRegistry
         string toolId,
         JsonElement arguments,
         Guid? operationId = null,
+        Guid? invokingNodeId = null,
         CancellationToken cancellationToken = default);
 }
 
