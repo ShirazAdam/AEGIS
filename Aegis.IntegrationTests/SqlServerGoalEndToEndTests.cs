@@ -1,5 +1,7 @@
 using System.Collections.Concurrent;
 using System.Data;
+using System.Diagnostics;
+using System.Diagnostics.Metrics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
@@ -12,7 +14,10 @@ using System.Text.RegularExpressions;
 using Aegis.Agents;
 using Aegis.Api;
 using Aegis.Audit;
+using Aegis.DataContext;
+using Aegis.ExecutionGraph;
 using Aegis.Governance;
+using Aegis.Observability;
 using Aegis.Orchestration;
 using Aegis.Orleans;
 using Aegis.Persistence;
@@ -31,6 +36,7 @@ using Microsoft.IdentityModel.Tokens;
 using Orleans;
 using Orleans.Configuration;
 using Orleans.Runtime;
+using Orleans.Storage;
 
 namespace Aegis.IntegrationTests;
 
@@ -51,13 +57,268 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
     private readonly Guid _otherTenant = Guid.NewGuid();
     private readonly string _serviceId = $"goal-e2e-{Guid.NewGuid():N}";
     private readonly string _scopeKey = NewKey();
-    private readonly string _oldKey = NewKey();
-    private readonly string _newKey = NewKey();
+    private static readonly string OldResponseKey = NewKey();
+    private static readonly string NewResponseKey = NewKey();
     private readonly SigningCredentials _credentials = new(
         new SymmetricSecurityKey(RandomNumberGenerator.GetBytes(32)), SecurityAlgorithms.HmacSha256);
 
     public Task InitializeAsync() => new SqlServerExecutionGraphMigrator(_connectionString).MigrateAsync();
     public Task DisposeAsync() => Task.CompletedTask;
+
+    [GoalEndToEndSqlFact]
+    public async Task ReadinessChecksSchemaAndOrleansAndSnapshotsDoNotExposeTenantData()
+    {
+        var graph = new SqlServerExecutionGraph(_connectionString);
+        await graph.AddNodeAsync(ExecutionNode.Create(_tenant, ExecutionNodeType.Goal, "private fixture payload"));
+        await graph.AddNodeAsync(ExecutionNode.Create(_otherTenant, ExecutionNodeType.Goal, "outside allowlist"));
+        var store = new SqlServerGraphOutboxStore(_connectionString, maximumAttempts: 1);
+        var claim = Assert.IsType<GraphOutboxClaim>(await store.ClaimAsync(_tenant, "worker", TimeSpan.FromMinutes(1)));
+        Assert.True(await store.RetryAsync(_tenant, claim.Message.OutboxId, claim.LeaseToken, TimeSpan.Zero));
+        var observed = new ConcurrentDictionary<(string Instrument, string State), long>();
+        using var meter = new MeterListener();
+        meter.InstrumentPublished = (instrument, listener) =>
+        {
+            if (instrument.Meter.Name == AegisTelemetry.InstrumentationName && instrument is ObservableGauge<long>)
+            {
+                listener.EnableMeasurementEvents(instrument);
+            }
+        };
+        meter.SetMeasurementEventCallback<long>((instrument, measurement, tags, _) =>
+        {
+            foreach (var tag in tags)
+            {
+                if (tag.Key == "aegis.state" && tag.Value is string state)
+                {
+                    observed[(instrument.Name, state)] = measurement;
+                }
+            }
+        });
+        meter.Start();
+        var spans = new ConcurrentQueue<(string Name, KeyValuePair<string, object?>[] Tags)>();
+        using var activities = new ActivityListener
+        {
+            ShouldListenTo = source => source.Name == AegisTelemetry.InstrumentationName,
+            Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            ActivityStopped = activity => spans.Enqueue((activity.OperationName, activity.TagObjects.ToArray()))
+        };
+        ActivitySource.AddActivityListener(activities);
+
+        await using var host = CreateHost(new ModelTransport(), monitoring: true);
+        using var client = CreateClient(host, _tenant, Subject);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/live")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/ready")).StatusCode);
+        using var deadline = new CancellationTokenSource(Deadline);
+        do
+        {
+            meter.RecordObservableInstruments();
+            if (observed.ContainsKey(("aegis.outbox.rows", "DeadLetter")))
+            {
+                break;
+            }
+            await Task.Delay(TimeSpan.FromMilliseconds(50), deadline.Token);
+        }
+        while (true);
+        Assert.Equal(1, observed[("aegis.outbox.rows", "DeadLetter")]);
+        Assert.Equal(0, observed[("aegis.outbox.rows", "Pending")]);
+        Assert.Contains(("aegis.goal.queue.rows", "Pending"), observed.Keys);
+        Assert.Contains(("aegis.provider.ledger.rows", "Uncertain"), observed.Keys);
+        await SubmitAsync(client);
+        var submission = Assert.Single(spans, span => span.Name == "goal.queue.submit");
+        var outcome = Assert.Single(submission.Tags);
+        Assert.Equal(new KeyValuePair<string, object?>("aegis.outcome", "accepted"), outcome);
+        Assert.Contains(spans, span => span.Name == "ops.snapshot");
+
+        await ExecuteSqlAsync("""
+            UPDATE dbo.AegisSchemaMigrations SET MigrationId = 'test-unexpected-migration'
+            WHERE MigrationId = '014_GraphOutboxPolicies';
+            """);
+        try
+        {
+            Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/live")).StatusCode);
+            var notReady = await client.GetAsync("/health/ready");
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, notReady.StatusCode);
+            Assert.Equal("Unhealthy", await notReady.Content.ReadAsStringAsync());
+        }
+        finally
+        {
+            await ExecuteSqlAsync("""
+                UPDATE dbo.AegisSchemaMigrations SET MigrationId = '014_GraphOutboxPolicies'
+                WHERE MigrationId = 'test-unexpected-migration';
+                """);
+        }
+        Assert.Equal(HttpStatusCode.OK, (await client.GetAsync("/health/ready")).StatusCode);
+    }
+
+    [GoalEndToEndSqlFact]
+    public async Task OutboxOperatorRoutesCanInspectRequeueAndPruneWithoutASink()
+    {
+        await new SqlServerExecutionGraph(_connectionString).AddNodeAsync(
+            ExecutionNode.Create(_tenant, ExecutionNodeType.Goal, "outbox operator"));
+        var store = new SqlServerGraphOutboxStore(_connectionString, maximumAttempts: 1);
+        var claim = Assert.IsType<GraphOutboxClaim>(await store.ClaimAsync(_tenant, "worker", TimeSpan.FromMinutes(1)));
+        Assert.True(await store.RetryAsync(_tenant, claim.Message.OutboxId, claim.LeaseToken, TimeSpan.Zero));
+        await using var host = CreateHost(new ModelTransport(), outboxOperators: true);
+        using var owner = CreateClient(host, _tenant, Subject);
+        using var outsideAllowlist = CreateClient(host, _otherTenant, Subject);
+        var dead = Assert.Single((await owner.GetFromJsonAsync<GraphOutboxDeadLetter[]>(
+            "/api/operator/outbox/dead-letters"))!);
+        Assert.Equal("SinkFailure", dead.Reason);
+        Assert.Equal(HttpStatusCode.Forbidden, (await outsideAllowlist.GetAsync("/api/operator/outbox/dead-letters")).StatusCode);
+        var path = $"/api/operator/outbox/{dead.OutboxId:D}/requeue";
+        var request = new GraphOutboxRequeueRequest(dead.Token);
+        Assert.Equal(HttpStatusCode.OK, (await owner.PostAsJsonAsync(path, request)).StatusCode);
+        Assert.Equal(HttpStatusCode.Conflict, (await owner.PostAsJsonAsync(path, request)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await owner.PostAsJsonAsync("/api/operator/outbox/retention",
+            new GraphOutboxRetentionRequest(7, 1))).StatusCode);
+        Assert.Equal(dead.OutboxId, (await store.ClaimAsync(_tenant, "worker", TimeSpan.FromMinutes(1)))!.Message.OutboxId);
+    }
+
+    [GoalEndToEndSqlFact]
+    public async Task OfflineKeyLifecycleResumesMigratesLegacyAndRefusesRetirementUntilUsageIsZero()
+    {
+        const string retired = "key-lifecycle-target";
+        const string snapshot = """{"private":"session"}""";
+        var old = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["Aegis:AgentSessions:KeyId"] = retired,
+            ["Aegis:AgentSessions:Key"] = OldResponseKey,
+            ["Aegis:ConversationHistory:KeyId"] = retired,
+            ["Aegis:ConversationHistory:Key"] = OldResponseKey
+        }).Build();
+        var values = new Dictionary<string, string?>();
+        foreach (var section in new[] { "GoalResponses", "AgentSessions", "ConversationHistory" })
+        {
+            values[$"Aegis:{section}:KeyId"] = "new-key";
+            values[$"Aegis:{section}:Key"] = NewResponseKey;
+            values[$"Aegis:{section}:PreviousKeys:0:KeyId"] = retired;
+            values[$"Aegis:{section}:PreviousKeys:0:Key"] = OldResponseKey;
+        }
+        values["Aegis:GoalResponses:PreviousKeys:1:KeyId"] = "old-key";
+        values["Aegis:GoalResponses:PreviousKeys:1:Key"] = OldResponseKey;
+        var current = new ConfigurationBuilder().AddInMemoryCollection(values).Build();
+        var execution = Guid.NewGuid();
+        var sessionId = Guid.NewGuid();
+        var legacyId = Guid.NewGuid();
+        var historyId = Guid.NewGuid();
+        var observed = DateTimeOffset.UtcNow;
+        var turnId = Guid.NewGuid();
+        var operation = Guid.NewGuid();
+        var binding = new ConversationHistoryTurnBinding(_tenant, historyId, execution, turnId, 1,
+            ConversationHistoryRole.User, DataClassification.Public, Provider, Model, operation, operation, observed);
+        SqlServerKeyMaintenance maintenance;
+        Guid goalExecution;
+        await using (var host = CreateHost(new ModelTransport(), responseKeyId: retired))
+        using (var client = CreateClient(host, _tenant, Subject))
+        {
+            var grainStorage = host.Services.GetRequiredKeyedService<IGrainStorage>("AegisRuntime");
+            maintenance = new(_connectionString, current, host.Services.GetRequiredService<IGrainStorageSerializer>());
+            foreach (var conversation in new[] { sessionId, legacyId })
+            {
+                var stored = conversation == legacyId ? snapshot
+                    : new AgentSessionStateProtector(old).Protect(_tenant, conversation, execution, "agent", 1, snapshot);
+                var session = new ConversationState
+                {
+                    TenantId = _tenant, ConversationId = conversation, ExecutionId = execution, Version = 1,
+                    AgentSessions = new() { ["agent"] = new(_tenant, conversation, execution, "agent", 1, stored, observed) }
+                };
+                await grainStorage.WriteStateAsync("conversation", GrainId.Create("conversation",
+                    RuntimeGrainKey.Create(_tenant, conversation)), new GrainState<ConversationState>(session));
+            }
+            var history = new ConversationHistoryState
+            {
+                TenantId = _tenant, ConversationId = historyId, ExecutionId = execution, Version = 1,
+                HighestClassification = DataClassification.Public, LastSequence = 1,
+                Turns = [new(turnId, 1, binding.Role, binding.Classification, Provider, Model, operation, operation,
+                    observed, Answer.Length, new ConversationHistoryProtector(old).Protect(binding, Answer))]
+            };
+            await grainStorage.WriteStateAsync("conversationHistory", GrainId.Create("conversationhistory",
+                RuntimeGrainKey.Create(_tenant, historyId)), new GrainState<ConversationHistoryState>(history));
+
+            goalExecution = await SubmitAsync(client);
+            var worker = host.Services.GetRequiredService<GoalWorkDispatcher>();
+            await worker.StartAsync(CancellationToken.None);
+            try
+            {
+                await WaitForStatusAsync(goalExecution, GoalWorkStatus.Completed);
+                await AssertStoredResponseAsync(goalExecution, retired);
+            }
+            finally
+            {
+                await worker.StopAsync(CancellationToken.None);
+            }
+            await Assert.ThrowsAsync<InvalidOperationException>(() => maintenance.RunAsync("usage", "sessions", retired, 0, 1));
+        }
+
+        foreach (var store in new[] { "responses", "sessions", "history" })
+        {
+            var usage = await maintenance.RunAsync("usage", store, retired, 0, 1);
+            Assert.Equal(1, usage.References);
+            Assert.Equal(store == "sessions" ? 1 : 0, usage.Legacy);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => maintenance.RunAsync("retire", store, retired, 0, 1));
+            var cursor = 0L;
+            KeyMaintenanceResult batch;
+            do
+            {
+                batch = await maintenance.RunAsync("migrate", store, null, cursor, 1);
+                Assert.InRange(batch.Rows, 0, 1);
+                cursor = batch.After;
+            }
+            while (batch.More);
+            Assert.Equal(0, (await maintenance.RunAsync("migrate", store, null, 0, 1)).Rewritten);
+            var retiredUsage = await maintenance.RunAsync("retire", store, retired, 0, 1);
+            Assert.Equal(0, retiredUsage.References);
+            Assert.Equal(0, retiredUsage.Legacy);
+            await maintenance.RunAsync("retire", store, retired, 0, 1);
+        }
+        await AssertStoredResponseAsync(goalExecution, "new-key");
+        await using var readers = CreateHost(new ModelTransport(), rotate: true);
+        using var owner = CreateClient(readers, _tenant, Subject);
+        await AssertResponseAsync(owner, goalExecution);
+        var storage = readers.Services.GetRequiredKeyedService<IGrainStorage>("AegisRuntime");
+        var activeOnly = new ConfigurationBuilder().AddInMemoryCollection(values.Where(item =>
+            !item.Key.Contains("PreviousKeys", StringComparison.Ordinal))).Build();
+        foreach (var conversation in new[] { sessionId, legacyId })
+        {
+            var loaded = new GrainState<ConversationState>(new());
+            await storage.ReadStateAsync("conversation", GrainId.Create("conversation",
+                RuntimeGrainKey.Create(_tenant, conversation)), loaded);
+            Assert.NotNull(loaded.State);
+            Assert.Equal(snapshot, new AgentSessionStateProtector(activeOnly).Unprotect(loaded.State.AgentSessions["agent"]));
+        }
+        var loadedHistory = new GrainState<ConversationHistoryState>(new());
+        await storage.ReadStateAsync("conversationHistory", GrainId.Create("conversationhistory",
+            RuntimeGrainKey.Create(_tenant, historyId)), loadedHistory);
+        Assert.NotNull(loadedHistory.State);
+        Assert.Equal(Answer, new ConversationHistoryProtector(activeOnly)
+            .Unprotect(binding, Assert.Single(loadedHistory.State.Turns).ProtectedText));
+    }
+
+    [GoalEndToEndSqlFact]
+    public async Task ProviderOperatorRoutesRequireExactGrantsAndUseTheAuthenticatedTenant()
+    {
+        var key = new ProviderOperationKey(_tenant, Guid.NewGuid(), Guid.NewGuid());
+        var digest = new string('A', 64);
+        var ledger = new SqlServerProviderExecutionLedger(_connectionString);
+        var claim = Assert.IsType<ProviderExecutionClaim>(await ledger.ClaimAsync(key, digest, false, null));
+        Assert.True(await ledger.MarkStartedAsync(claim));
+        Assert.True(await ledger.FinishAsync(claim, ProviderExecutionOutcome.Uncertain, null));
+        var transport = new ModelTransport();
+        await using var host = CreateHost(transport, providerOperations: true);
+        using var owner = CreateClient(host, _tenant, Subject);
+        using var denied = CreateClient(host, _tenant, OtherSubject);
+        using var anonymous = host.CreateClient();
+        var path = $"/api/operator/provider/{key.ExecutionId:D}/{key.OperationId:D}";
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync(path)).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden, (await denied.GetAsync(path)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await owner.GetAsync(path)).StatusCode);
+        var resolution = new ResolveProviderOperationRequest("Abandoned", digest);
+        Assert.Equal(HttpStatusCode.Forbidden, (await denied.PostAsJsonAsync(path + "/resolution", resolution)).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await owner.PostAsJsonAsync(path + "/resolution", resolution)).StatusCode);
+        Assert.Equal(HttpStatusCode.NotFound, (await owner.GetAsync($"/api/operator/provider/{Guid.NewGuid():D}/{key.OperationId:D}")).StatusCode);
+        Assert.Equal(HttpStatusCode.OK, (await owner.PostAsJsonAsync("/api/operator/provider/retention",
+            new ProviderRetentionRequest(30, 1))).StatusCode);
+        Assert.Empty(transport.Requests);
+    }
 
     [GoalEndToEndSqlFact]
     public async Task SubmitsDispatchesAndRetrievesEncryptedResponsesAcrossKeyRotation()
@@ -417,7 +678,9 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
 
     private SqlServerGoalWorkStore Store => new(_connectionString);
 
-    private GoalHost CreateHost(ModelTransport transport, bool rotate = false, IExecutionProvider? provider = null)
+    private GoalHost CreateHost(ModelTransport transport, bool rotate = false, IExecutionProvider? provider = null,
+        bool providerOperations = false, string? responseKeyId = null, bool outboxOperators = false,
+        bool monitoring = false)
     {
         var values = new Dictionary<string, string?>
         {
@@ -425,14 +688,20 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
             ["Aegis:GoalSubmission:Enabled"] = "true",
             ["Aegis:GoalWorker:Enabled"] = "false",
             ["Aegis:GraphOutbox:Enabled"] = "false",
+            ["Aegis:GraphOutbox:OperatorEnabled"] = outboxOperators.ToString(),
+            ["Aegis:GraphOutbox:RetentionEnabled"] = outboxOperators.ToString(),
+            ["Aegis:GraphOutbox:TenantIds:0"] = _tenant.ToString("D"),
+            ["Aegis:Telemetry:SnapshotsEnabled"] = monitoring.ToString(),
+            ["Aegis:ProviderOperations:Enabled"] = providerOperations.ToString(),
+            ["Aegis:ProviderOperations:RetentionEnabled"] = providerOperations.ToString(),
             ["Aegis:Authentication:Authority"] = "",
             ["Aegis:Authentication:Audience"] = "",
             ["Aegis:Authentication:TenantClaim"] = "tenant_id",
             ["Aegis:Authentication:SubjectClaim"] = "sub",
             ["Aegis:GoalWorker:ModelId"] = Model,
             ["Aegis:Internal:ScopeTicketSigningKey"] = _scopeKey,
-            ["Aegis:GoalResponses:KeyId"] = rotate ? "new-key" : "old-key",
-            ["Aegis:GoalResponses:Key"] = rotate ? _newKey : _oldKey,
+            ["Aegis:GoalResponses:KeyId"] = responseKeyId ?? (rotate ? "new-key" : "old-key"),
+            ["Aegis:GoalResponses:Key"] = rotate ? NewResponseKey : OldResponseKey,
             ["Aegis:ModelProvider:ProviderId"] = Provider,
             ["Aegis:ModelProvider:Endpoint"] = "https://model.example.test/chat",
             ["Aegis:ModelProvider:ApiKey"] = "fixture-only",
@@ -443,7 +712,7 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
         if (rotate)
         {
             values["Aegis:GoalResponses:PreviousKeys:0:KeyId"] = "old-key";
-            values["Aegis:GoalResponses:PreviousKeys:0:Key"] = _oldKey;
+            values["Aegis:GoalResponses:PreviousKeys:0:Key"] = OldResponseKey;
         }
 
         var permissions = new[]
@@ -453,7 +722,13 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
             (GovernanceActions.AccessData, "ExecutionEntity", "goal.read"),
             (GovernanceActions.InvokeAgent, "Agent", "goal-worker"),
             (GovernanceActions.InvokeTool, "Tool", "goal.metrics"),
-            (GovernanceActions.SelectModel, "Model", $"{Provider}/{Model}")
+            (GovernanceActions.SelectModel, "Model", $"{Provider}/{Model}"),
+            ("operations.admin", "ExecutionEntity", "provider.inspect"),
+            ("operations.admin", "ExecutionEntity", "provider.resolve"),
+            ("operations.admin", "ExecutionEntity", "provider.retention"),
+            ("operations.admin", "ExecutionEntity", "outbox.inspect"),
+            ("operations.admin", "ExecutionEntity", "outbox.requeue"),
+            ("operations.admin", "ExecutionEntity", "outbox.retention")
         };
         var identities = new[] { (_tenant, Subject), (_tenant, OtherSubject), (_otherTenant, Subject) };
         for (var index = 0; index < identities.Length; index++)
@@ -469,6 +744,12 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
                 values[$"{prefix}:Permissions:{permission}:Action"] = action;
                 values[$"{prefix}:Permissions:{permission}:ResourceKind"] = kind;
                 values[$"{prefix}:Permissions:{permission}:ResourceId"] = id;
+            }
+            if (outboxOperators && index == 2)
+            {
+                values[$"{prefix}:Permissions:1:Action"] = "operations.admin";
+                values[$"{prefix}:Permissions:1:ResourceKind"] = "ExecutionEntity";
+                values[$"{prefix}:Permissions:1:ResourceId"] = "outbox.inspect";
             }
         }
 

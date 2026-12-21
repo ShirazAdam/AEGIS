@@ -19,8 +19,13 @@ public sealed class SqlServerExecutionGraphMigrator
         new("008_GoalWorkItems", "Aegis.Persistence.Migrations.008_GoalWorkItems.sql"),
         new("009_GoalResponses", "Aegis.Persistence.Migrations.009_GoalResponses.sql"),
         new("010_ExecutionGraphOutboxDelivery", "Aegis.Persistence.Migrations.010_ExecutionGraphOutboxDelivery.sql"),
-        new("011_ProviderExecutions", "Aegis.Persistence.Migrations.011_ProviderExecutions.sql")
+        new("011_ProviderExecutions", "Aegis.Persistence.Migrations.011_ProviderExecutions.sql"),
+        new("012_ProviderOperationSeals", "Aegis.Persistence.Migrations.012_ProviderOperationSeals.sql"),
+        new("013_EncryptionKeyLifecycle", "Aegis.Persistence.Migrations.013_EncryptionKeyLifecycle.sql"),
+        new("014_GraphOutboxPolicies", "Aegis.Persistence.Migrations.014_GraphOutboxPolicies.sql")
     ];
+    public static IReadOnlyList<string> ExpectedMigrationIds { get; } =
+        Array.AsReadOnly(Migrations.Select(migration => migration.Id).ToArray());
     private readonly string _connectionString;
 
     public SqlServerExecutionGraphMigrator(string connectionString)

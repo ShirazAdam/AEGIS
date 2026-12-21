@@ -1,6 +1,7 @@
 using System.Data;
 using Aegis.Agents;
 using Aegis.Audit;
+using Aegis.Observability;
 using Microsoft.Data.SqlClient;
 
 namespace Aegis.Persistence;
@@ -29,6 +30,7 @@ public sealed class SqlServerProviderExecutionLedger(string connectionString) : 
         bool allowRejectedRetry = true,
         CancellationToken cancellationToken = default)
     {
+        using var telemetry = OperationalTelemetry.Start("provider.ledger.claim");
         if (key.TenantId == Guid.Empty || key.ExecutionId == Guid.Empty || key.OperationId == Guid.Empty ||
             goalLeaseToken == Guid.Empty || !AuditEventIntegrity.IsHash(requestHash))
         {
@@ -46,6 +48,11 @@ public sealed class SqlServerProviderExecutionLedger(string connectionString) : 
                    @Until = LeaseUntil, @PriorGoalAttempt = GoalAttempt
             FROM dbo.ProviderExecutions WITH (UPDLOCK, HOLDLOCK)
             WHERE TenantId = @TenantId AND ExecutionId = @ExecutionId AND OperationId = @OperationId;
+
+            IF EXISTS (
+                SELECT 1 FROM dbo.ProviderOperationSeals
+                WHERE TenantId = @TenantId AND ExecutionId = @ExecutionId AND OperationId = @OperationId)
+                RETURN;
 
             DECLARE @Now datetimeoffset(7) = SYSUTCDATETIME();
             IF @Until > @Now OR @GoalUntil <= @Now RETURN;
@@ -109,6 +116,7 @@ public sealed class SqlServerProviderExecutionLedger(string connectionString) : 
         }
 
         await transaction.CommitAsync(cancellationToken);
+        telemetry.Complete(claim is null ? "refused" : claim.ReconciliationOnly ? "reconciliation" : "reserved");
         return claim;
     }
 
@@ -134,6 +142,7 @@ public sealed class SqlServerProviderExecutionLedger(string connectionString) : 
         ProviderExecutionClaim claim, ProviderExecutionOutcome? outcome, string? outputHash,
         CancellationToken cancellationToken)
     {
+        using var telemetry = OperationalTelemetry.Start("provider.ledger.transition");
         await using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(cancellationToken);
@@ -163,6 +172,8 @@ public sealed class SqlServerProviderExecutionLedger(string connectionString) : 
         command.Parameters.Add("@OutputHash", SqlDbType.Char, 64).Value = (object?)outputHash?.ToUpperInvariant() ?? DBNull.Value;
         var updated = await command.ExecuteScalarAsync(cancellationToken) is 1;
         await transaction.CommitAsync(cancellationToken);
+        telemetry.Complete(!updated ? "fenced" : outcome?.ToString() ??
+            (claim.ReconciliationOnly ? "reconciliation" : "dispatching"));
         return updated;
     }
 

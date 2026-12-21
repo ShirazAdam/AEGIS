@@ -15,6 +15,82 @@ namespace Aegis.IntegrationTests;
 public sealed class SqlServerGoalWorkTests
 {
     [GoalWorkSqlServerFact]
+    public async Task OperatorResolutionIsTenantScopedFencedAndAuditedOnce()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("AEGIS_GOAL_TEST_SQLSERVER_CONNECTION_STRING")!;
+        await new SqlServerExecutionGraphMigrator(connectionString).MigrateAsync();
+        var key = new ProviderOperationKey(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var hash = new string('A', 64);
+        var evidence = new string('C', 64);
+        var ledger = new SqlServerProviderExecutionLedger(connectionString);
+        var operation = new SqlServerProviderOperations(connectionString);
+        var claim = Assert.IsType<ProviderExecutionClaim>(await ledger.ClaimAsync(key, hash, true, null));
+        Assert.True(await ledger.MarkStartedAsync(claim));
+        Assert.Equal(ProviderResolutionResult.Conflict, await operation.ResolveAsync(key,
+            ProviderOperatorDisposition.ConfirmedNotExecuted, evidence, "operator", default));
+        Assert.True(await ledger.FinishAsync(claim, ProviderExecutionOutcome.Uncertain, null));
+
+        var lookup = Assert.IsType<ProviderExecutionClaim>(await ledger.ClaimAsync(key, hash, true, null));
+        Assert.Equal(ProviderResolutionResult.Conflict, await operation.ResolveAsync(key,
+            ProviderOperatorDisposition.ConfirmedNotExecuted, evidence, "operator", default));
+        Assert.Null(await operation.InspectAsync(key with { TenantId = Guid.NewGuid() }, default));
+        await ExpireProviderLeaseAsync(connectionString, lookup);
+
+        var results = await Task.WhenAll(Enumerable.Range(0, 3).Select(_ => operation.ResolveAsync(key,
+            ProviderOperatorDisposition.ConfirmedNotExecuted, evidence, "operator", default).AsTask()));
+        Assert.Single(results, x => x == ProviderResolutionResult.Recorded);
+        Assert.Equal(2, results.Count(x => x == ProviderResolutionResult.AlreadyRecorded));
+        Assert.Equal(ProviderResolutionResult.Conflict, await operation.ResolveAsync(key,
+            ProviderOperatorDisposition.Abandoned, evidence, "operator", default));
+        Assert.False(await ledger.MarkStartedAsync(lookup));
+        Assert.Null(await ledger.ClaimAsync(key, hash, true, null));
+        Assert.NotNull(await ledger.ClaimAsync(key with { OperationId = Guid.NewGuid() }, hash, true, null));
+        Assert.Equal(evidence, (await operation.InspectAsync(key, default))!.EvidenceHash);
+        var item = Assert.Single(await new SqlServerAuditEventStore(connectionString)
+            .GetExecutionEventsAsync(key.TenantId, key.ExecutionId), x => x.Name == "ProviderOperatorResolution");
+        Assert.Equal("operator", item.ActorId);
+        Assert.Equal(evidence, item.Attributes["evidenceSha256"]);
+    }
+
+    [GoalWorkSqlServerFact]
+    public async Task RetentionPrunesOnlyOldCompletionsAndTheSealBlocksReplay()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("AEGIS_GOAL_TEST_SQLSERVER_CONNECTION_STRING")!;
+        await new SqlServerExecutionGraphMigrator(connectionString).MigrateAsync();
+        var ledger = new SqlServerProviderExecutionLedger(connectionString);
+        var operations = new SqlServerProviderOperations(connectionString);
+        var old = new ProviderOperationKey(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+        var young = old with { OperationId = Guid.NewGuid() };
+        var parked = old with { OperationId = Guid.NewGuid() };
+        var digest = new string('A', 64);
+        foreach (var key in new[] { old, young, parked })
+        {
+            var claim = Assert.IsType<ProviderExecutionClaim>(await ledger.ClaimAsync(key, digest, true, null));
+            Assert.True(await ledger.MarkStartedAsync(claim));
+            Assert.True(key == parked
+                ? await ledger.FinishAsync(claim, ProviderExecutionOutcome.Uncertain, null)
+                : await ledger.FinishAsync(claim, ProviderExecutionOutcome.Completed, digest));
+        }
+
+        await using var connection = new SqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var age = new SqlCommand("""
+            UPDATE dbo.ProviderExecutions SET UpdatedAt = DATEADD(DAY, -31, SYSUTCDATETIME())
+            WHERE TenantId = @tenant AND OperationId <> @young;
+            """, connection);
+        age.Parameters.AddWithValue("@tenant", old.TenantId);
+        age.Parameters.AddWithValue("@young", young.OperationId);
+        Assert.Equal(2, await age.ExecuteNonQueryAsync());
+        Assert.Equal(1, await operations.PruneCompletedAsync(old.TenantId, 30, 1, "operator", default));
+        Assert.Equal(0, await operations.PruneCompletedAsync(old.TenantId, 30, 1, "operator", default));
+        Assert.NotNull(await operations.InspectAsync(parked, default));
+        Assert.Null(await ledger.ClaimAsync(old, digest, true, null));
+        var item = Assert.Single(await new SqlServerAuditEventStore(connectionString)
+            .GetExecutionEventsAsync(old.TenantId, old.ExecutionId), x => x.Name == "ProviderLedgerPruned");
+        Assert.Equal(digest, item.Attributes["outputSha256"]);
+    }
+
+    [GoalWorkSqlServerFact]
     public async Task CompletionPersistsEncryptedResponseAndRestrictsRetrieval()
     {
         var connectionString = Environment.GetEnvironmentVariable("AEGIS_GOAL_TEST_SQLSERVER_CONNECTION_STRING")!;

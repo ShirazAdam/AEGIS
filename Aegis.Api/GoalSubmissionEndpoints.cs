@@ -1,5 +1,6 @@
 using Aegis.Audit;
 using Aegis.Governance;
+using Aegis.Observability;
 using Aegis.Orchestration;
 using Microsoft.AspNetCore.Authorization;
 
@@ -57,10 +58,12 @@ public static class GoalSubmissionEndpoints
                     using var scopeLease = scopeContext.Enter(scope);
                     try
                     {
+                        using var telemetry = OperationalTelemetry.Start("goal.queue.submit");
                         var result = await submissions.SubmitAsync(
                             request.Goal,
                             operationId,
                             cancellationToken);
+                        telemetry.Complete("accepted");
                         return Results.Accepted(value: result);
                     }
                     catch (AuthorisationDeniedException)
@@ -110,7 +113,7 @@ public static class GoalSubmissionEndpoints
             .RequireAuthorization();
     }
 
-    private static async ValueTask<ExecutionIdentity?> ResolveIdentityAsync(
+    internal static async ValueTask<ExecutionIdentity?> ResolveIdentityAsync(
         ExecutionIdentityAccessor identityAccessor,
         IAuditEventStore audit,
         string operation,

@@ -4,6 +4,7 @@ using System.Text;
 using System.Text.Json;
 using Aegis.Audit;
 using Aegis.DataContext;
+using Aegis.Observability;
 using Aegis.Security;
 using Microsoft.Extensions.Configuration;
 using Orleans;
@@ -173,7 +174,10 @@ public sealed class ConversationHistoryProtector : IConversationHistoryProtector
         }
     }
 
-    public string Unprotect(ConversationHistoryTurnBinding binding, string protectedText)
+    public string Unprotect(ConversationHistoryTurnBinding binding, string protectedText) =>
+        Unprotect(binding, protectedText, out _);
+
+    public string Unprotect(ConversationHistoryTurnBinding binding, string protectedText, out string keyId)
     {
         if (protectedText is null || !protectedText.StartsWith(StorageEnvelopePrefix, StringComparison.Ordinal))
         {
@@ -196,6 +200,7 @@ public sealed class ConversationHistoryProtector : IConversationHistoryProtector
             throw new CryptographicException("The stored conversation turn envelope has an unsupported version.");
         }
 
+        keyId = envelope.KeyId;
         var plaintext = _keyRing.Unprotect(
             new AesGcmProtectedPayload(envelope.KeyId, envelope.Nonce, envelope.Ciphertext, envelope.Tag),
             AssociatedData(binding),
@@ -300,9 +305,10 @@ public sealed class ConversationHistoryGrain(
 
     public async Task<ConversationHistorySnapshot> GetHistoryAsync(Guid tenantId, Guid executionId)
     {
+        using var telemetry = OperationalTelemetry.Start("history.read");
         var (keyTenantId, conversationId) = RuntimeGrainKey.Parse(this.GetPrimaryKeyString());
         ValidateKey(tenantId, executionId, keyTenantId, conversationId);
-        return await authorizer.ExecuteAsync(
+        var snapshot = await authorizer.ExecuteAsync(
             tenantId,
             executionId,
             RuntimeEntityKind.Conversation,
@@ -314,6 +320,8 @@ public sealed class ConversationHistoryGrain(
                 ValidateState(current, tenantId, executionId, conversationId);
                 return ValueTask.FromResult(Snapshot(current, tenantId, conversationId, executionId));
             });
+        telemetry.Complete("loaded", snapshot.Turns.Count);
+        return snapshot;
     }
 
     public async Task<ConversationHistoryAppendResult> AppendExchangeAsync(
@@ -321,13 +329,14 @@ public sealed class ConversationHistoryGrain(
         Guid executionId,
         ConversationHistoryExchange exchange)
     {
+        using var telemetry = OperationalTelemetry.Start("history.append");
         var (keyTenantId, conversationId) = RuntimeGrainKey.Parse(this.GetPrimaryKeyString());
         ValidateKey(tenantId, executionId, keyTenantId, conversationId);
         var turns = ValidateExchange(exchange);
         var exchangeHash = HashExchange(conversationId, exchange, turns);
         var occurredAt = turns[^1].RecordedAt;
 
-        return await authorizer.ExecuteAsync(
+        var result = await authorizer.ExecuteAsync(
             tenantId,
             executionId,
             RuntimeEntityKind.Conversation,
@@ -466,6 +475,9 @@ public sealed class ConversationHistoryGrain(
                 return new ConversationHistoryAppendResult(
                     ConversationHistoryAppendStatus.Appended, nextVersion, exchangeHash);
             });
+        telemetry.Complete(result.Status.ToString(),
+            result.Status == ConversationHistoryAppendStatus.Appended ? turns.Length : 0);
+        return result;
     }
 
     /// <summary>Unknown or unrecognised classifications are treated as <see cref="DataClassification.Restricted"/>.</summary>

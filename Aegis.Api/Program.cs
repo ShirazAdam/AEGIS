@@ -13,8 +13,12 @@ using Aegis.Tools;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.IdentityModel.Tokens;
+using OpenTelemetry;
+using OpenTelemetry.Metrics;
+using OpenTelemetry.Trace;
 using Orleans.Configuration;
 using Orleans.Hosting;
+using Orleans.Storage;
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddAegisAgentFramework();
@@ -34,6 +38,8 @@ if (args.Contains("--migrate-execution-graph", StringComparer.OrdinalIgnoreCase)
     await new SqlServerExecutionGraphMigrator(connectionString).MigrateAsync();
     return;
 }
+
+builder.AddOperationalMonitoring(connectionString);
 
 var authority = builder.Configuration["Aegis:Authentication:Authority"];
 var audience = builder.Configuration["Aegis:Authentication:Audience"];
@@ -114,7 +120,13 @@ if (!string.IsNullOrWhiteSpace(connectionString))
 {
     builder.Services.AddSingleton<IGoalWorkStore>(_ => new SqlServerGoalWorkStore(connectionString));
     builder.Services.AddSingleton<IProviderExecutionLedger>(_ => new SqlServerProviderExecutionLedger(connectionString));
-    builder.Services.AddSingleton<IGraphOutboxStore>(_ => new SqlServerGraphOutboxStore(connectionString));
+    builder.Services.AddSingleton(_ => new SqlServerProviderOperations(connectionString));
+    builder.Services.AddSingleton<OperatorAuthorisation>();
+    builder.Services.AddSingleton<IGraphOutboxStore>(_ => new SqlServerGraphOutboxStore(connectionString,
+        builder.Configuration.GetValue("Aegis:GraphOutbox:MaximumAttempts", 5),
+        builder.Configuration.GetValue("Aegis:GraphOutbox:RetryCapSeconds", 3600),
+        builder.Configuration.GetValue("Aegis:GraphOutbox:RetryDelaySeconds", 30)));
+    builder.Services.AddSingleton(_ => new SqlServerGraphOutboxOperations(connectionString));
     builder.Services.AddSingleton<GoalSubmissionService>();
     builder.Services.AddSingleton<GoalResponseService>();
 }
@@ -183,6 +195,7 @@ if (goalSubmissionEnabled)
 
 if (!string.IsNullOrWhiteSpace(connectionString))
 {
+    builder.Services.AddHostedService(services => new KeyRuntimeFence(connectionString, builder.Configuration));
     // Provider-neutral conversation history is enabled only with Orleans storage and its own encryption key.
     var conversationHistoryEnabled = builder.Configuration
         .GetSection(ConversationHistoryProtector.ConfigurationSectionPath)
@@ -225,16 +238,68 @@ if (!string.IsNullOrWhiteSpace(connectionString))
 
 var app = builder.Build();
 
+if (builder.Configuration["key-maintenance"] is { } maintenance)
+{
+    if (string.IsNullOrWhiteSpace(connectionString) ||
+        !builder.Configuration.GetValue<bool>("Aegis:KeyMaintenance:Enabled"))
+    {
+        Console.Error.WriteLine("Key maintenance requires explicit enablement and the SQL connection.");
+        Environment.ExitCode = 1;
+        return;
+    }
+
+    try
+    {
+        var options = app.Configuration.GetSection("Aegis:KeyMaintenance");
+        var export = app.Configuration.GetValue<bool>("Aegis:Telemetry:ConsoleExporterEnabled");
+        using var traces = export ? Sdk.CreateTracerProviderBuilder()
+            .AddSource(AegisTelemetry.InstrumentationName).AddConsoleExporter().Build() : null;
+        using var metrics = export ? Sdk.CreateMeterProviderBuilder()
+            .AddMeter(AegisTelemetry.InstrumentationName).AddConsoleExporter().Build() : null;
+        var result = await new SqlServerKeyMaintenance(connectionString, app.Configuration,
+                app.Services.GetRequiredService<IGrainStorageSerializer>())
+            .RunAsync(maintenance, options["Store"] ?? "", options["KeyId"],
+                options.GetValue<long>("After"), options.GetValue("BatchSize", 8));
+        Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(result));
+    }
+    catch (Exception exception)
+    {
+        // A serializer exception can contain stored content. Never print it or its inner exceptions.
+        Console.Error.WriteLine($"Key maintenance refused or failed ({exception.GetType().Name}). " +
+            "Check the offline lock, key usage, configuration, SQL permissions and stored state.");
+        Environment.ExitCode = 1;
+    }
+    finally
+    {
+        await app.DisposeAsync();
+    }
+    return;
+}
+
 app.UseAuthentication();
 app.UseAuthorization();
 app.MapGet("/", () => "Hello World!");
+app.MapOperationalMonitoring();
+if (!string.IsNullOrWhiteSpace(connectionString) &&
+    app.Configuration.GetValue<bool>("Aegis:ProviderOperations:Enabled"))
+{
+    app.MapProviderOperations();
+}
+if (app.Configuration.GetValue<bool>("Aegis:GraphOutbox:OperatorEnabled"))
+{
+    if (string.IsNullOrWhiteSpace(connectionString))
+    {
+        throw new InvalidOperationException("Set ConnectionStrings:ExecutionGraph before enabling graph outbox operators.");
+    }
+    app.MapGraphOutboxOperators();
+}
 if (goalSubmissionEnabled)
 {
     _ = app.Services.GetRequiredService<IGoalResponseProtector>();
     _ = app.Services.GetRequiredService<ExecutionScopeTicketService>();
     app.MapGoalSubmission();
 }
-app.Run();
+await app.RunAsync();
 
 public partial class Program
 {
