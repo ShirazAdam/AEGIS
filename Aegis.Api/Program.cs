@@ -131,6 +131,8 @@ if (!string.IsNullOrWhiteSpace(connectionString))
     builder.Services.AddSingleton<GoalResponseService>();
 }
 
+builder.Services.AddAegisDataCatalogue(builder.Configuration, connectionString);
+
 if (builder.Configuration.GetValue<bool>("Aegis:GraphOutbox:Enabled"))
 {
     if (string.IsNullOrWhiteSpace(connectionString))
