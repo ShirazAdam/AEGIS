@@ -100,6 +100,29 @@ public sealed class SqlServerExecutionGraphTests
     }
 
     [SqlServerFact]
+    public async Task ConcurrentAuditWritesForDifferentExecutionsDoNotDeadlock()
+    {
+        var (connectionString, _) = await CreateGraphAsync();
+        var tenantId = Guid.NewGuid();
+        var executions = Enumerable.Range(0, 24).Select(_ => Guid.NewGuid()).ToArray();
+        var store = new SqlServerAuditEventStore(connectionString);
+        var writes = executions
+            .SelectMany(executionId => Enumerable.Range(0, 4).Select(_ => executionId))
+            .Select(executionId => Task.Run(async () => await store.AppendAsync(new DecisionEvent(
+                Guid.NewGuid(),
+                "Approved").ToAuditEvent(tenantId, executionId, "agent-a"))))
+            .ToArray();
+
+        await Task.WhenAll(writes);
+        foreach (var executionId in executions)
+        {
+            var events = await store.GetExecutionEventsAsync(tenantId, executionId);
+            Assert.Equal(new long[] { 1, 2, 3, 4 }, events.Select(item => item.SequenceNumber));
+            Assert.True((await new ExecutionReplayService(store).ReplayAsync(tenantId, executionId)).IntegrityVerified);
+        }
+    }
+
+    [SqlServerFact]
     public async Task FailedAuditInsertCanBeRetriedWithoutASequenceGap()
     {
         var (connectionString, _) = await CreateGraphAsync();
