@@ -25,7 +25,7 @@ When a validated token reaches either goal endpoint but its tenant or subject cl
 
 The queue records submission with graph and audit data transactionally. SQL leases fence both goal work and [provider execution](#durable-provider-recovery). Possible delivery permits only a governed result lookup, never blind resubmission. Response bodies are AES-GCM encrypted with tenant, execution and work identifiers as associated data; SQL retains the encrypted envelope and a content digest, and retrieval is exact-subject, tenant-scoped, audited and fail-closed. Audit replay reports recorded evidence but never decrypts responses or reissues external effects.
 
-The model adapter requires an explicit model configuration and secret API key, supports HTTPS (or loopback HTTP for development), and does not provide real pricing or model benchmarks. Provider errors can have uncertain outcomes. The single-turn Agent Framework adapter accepts a Data Context request through the provider path when no agent delegation is configured. The host must supply a governed data context provider that uses the trusted current execution scope; tenant and subject must match. Context is passed as untrusted metadata, not instructions. Delegated provider calls still reject context because the narrower agent scope is not propagated to the context authoriser. The goal worker does not yet request context. Streaming, MCP invocation, general-purpose tool selection, data-source retrieval and live provider verification are outside this slice.
+The model adapter requires an explicit model configuration and secret API key, supports HTTPS (or loopback HTTP for development), and does not provide real pricing or model benchmarks. Provider errors can have uncertain outcomes. The single-turn Agent Framework adapter accepts a Data Context request through the provider path when no agent delegation is configured. The host must supply a governed data context provider that uses the trusted current execution scope; tenant and subject must match. Context is passed as untrusted metadata, not instructions. Delegated provider calls still reject context because the narrower agent scope is not propagated to the context authoriser. The goal worker does not yet request context. Streaming, MCP invocation on the goal path (agents created through the factory can opt in to [approved MCP tools](#agent-framework-mcp-tools)), general-purpose tool selection, data-source retrieval and live provider verification are outside this slice.
 
 Controlled SQL tests use local identities and fake or in-process provider transports. Most simulate lease expiry or restart a test host; API 1.0.13 adds [multi-silo termination tests](#multi-silo-termination-tests) that terminate a separate silo process on one machine. No test covers a network partition, SQL Server failover or a live provider. Keep `Aegis:GoalWorker:Enabled` unset/false: enabling it still stops host startup. No live identity provider or model endpoint has been verified.
 
@@ -188,13 +188,49 @@ Migrations `003`–`006` install the Orleans query catalogue, grain-state storag
 
 `Aegis.Agents` defines the framework-neutral `IAegisAgent`, `IReasoningAgent`, invocation request/result contracts and agent roles. `Aegis.Providers` uses [Microsoft Agent Framework 1.28.0](https://www.nuget.org/packages/Microsoft.Agents.AI/1.28.0) (the current stable NuGet release checked for this integration) to create `ConversationAgent`, `PlannerAgent`, `DomainAgent`, `SmeAgent` and `ValidatorAgent` wrappers. The adapter accepts `Microsoft.Extensions.AI.IChatClient` and local `AIFunction` tools, keeping the inference provider abstract. The API registers `AgentFrameworkAgentFactory` through `AddAegisAgentFramework`; hosts supply configured chat clients, agent instructions and optional tools. No model provider or tool implementation is registered by default.
 
-Each invocation requires an authenticated current execution scope matching its tenant and execution IDs. The wrapper routes agent invocation through `IGovernedOperationExecutor.ExecuteAgentAsync`; the chat-client adapter governs each inference request with `SelectModel` and records `ModelEvent` start/completion/failure records containing hashes rather than prompt or response text. Agent Framework function-invocation middleware routes local function calls through `ExecuteToolAsync`; denied tools are not invoked. The only tools accepted by the factory are local `AIFunction` instances so provider-hosted, remote and hosted-MCP tools cannot bypass this middleware. Missing scope, failed governance audit or failed model audit blocks the corresponding operation.
+Each invocation requires an authenticated current execution scope matching its tenant and execution IDs. The wrapper routes agent invocation through `IGovernedOperationExecutor.ExecuteAgentAsync`; the chat-client adapter governs each inference request with `SelectModel` and records `ModelEvent` start/completion/failure records containing hashes rather than prompt or response text. Agent Framework function-invocation middleware routes local function calls through `ExecuteToolAsync`; denied tools are not invoked. The factory accepts local `AIFunction` instances and, from API 1.0.15, opt-in [approved MCP tool mappings](#agent-framework-mcp-tools); provider-hosted, remote and hosted-MCP tools are not accepted, so they cannot bypass this middleware or the MCP registry. Missing scope, failed governance audit or failed model audit blocks the corresponding operation.
 
 Conversation state is restored and saved through the tenant-scoped `ConversationGrain`, with optimistic per-agent session versions. Prompt and response references are audited as hashes. An invocation may request context by asset IDs; the adapter checks the request's tenant and subject against the current trusted scope, then obtains metadata through `IDataContextProvider`, which performs data authorisation before catalogue access. The resulting document contains metadata, not source rows. Its descriptive values remain untrusted content, and the adapter's fixed system guidance is only defence in depth—the runtime governance checks are the security boundary. Requesting context without a configured provider fails closed.
 
 Limitations: the API still defaults to a missing trusted-scope accessor and an empty deny-by-default policy, and no real `IChatClient` provider or tool function is wired. The adapter does not enqueue reasoning runs through an Orleans worker; Orleans currently persists conversation sessions and provides task scheduling separately. Agent Framework session JSON contains sensitive conversation state; migrate legacy plaintext and protect the database and backups. Agent/model/tool effects, session persistence and audit storage do not share a transaction and do not provide exactly-once execution. Streaming chat responses are buffered by the adapter; the framework-neutral Aegis agent contract currently exposes non-streaming invocation only.
 
 The integration follows the official [Agent Framework agent](https://learn.microsoft.com/agent-framework/concepts/agents/) and [middleware](https://learn.microsoft.com/agent-framework/concepts/agents/middleware/) APIs. Package compatibility was checked against the NuGet release metadata; version 1.28.0 supports .NET 8 and later target frameworks.
+
+### Agent Framework MCP tools
+
+From API 1.0.15 a host can expose registered MCP tools to a factory-created agent. Nothing is exposed by default: the host must pass explicit `AgentFrameworkMcpToolMapping` approvals, and the factory must have the governed `IMcpRegistry` (`AddAegisMcp()`; the API passes it automatically). Supplying mappings without a registry fails at agent creation.
+
+```csharp
+var mapping = new AgentFrameworkMcpToolMapping(
+    functionName: "remote_search",
+    serverId: "example-remote",
+    toolId: "search",
+    description: "Searches the operator-approved index.",
+    inputSchemaJson: """{"type":"object","properties":{"query":{"type":"string","maxLength":256}},"required":["query"],"additionalProperties":false}""");
+var agent = factory.CreateSmeAgent(chatClient, options, localTools, mcpTools: [mapping]);
+```
+
+Each mapping:
+
+- names a registered server and tool, never an endpoint, credential or URL;
+- has an operator-pinned function name (1-64 ASCII letters, digits, `_` or `-`), description and input schema in the [supported subset](#remote-mcp-servers). Pin the same schema as the server registration, because arguments must satisfy both; nothing is taken from the MCP server or the model;
+- must not collide (case-insensitively) with a local tool or another mapping on that agent, and a tool may be mapped only once. At most 32 mappings are allowed per agent.
+
+Every call is dispatched only through `IMcpRegistry.InvokeToolAsync`. The registry, not the function-invocation middleware, then authorises the agent, `UseMcpServer` and `InvokeTool` (`serverId/toolId`), and records audit and graph provenance. Local tools keep their existing middleware governance. Before the registry is called, the adapter:
+
+1. re-reads the ambient agent scope and agent identity together with the host's `ICurrentExecutionScopeAccessor`. It refuses the call (`ScopeUnavailable` or `ScopeMismatch`) unless they are present, authenticated and have the same scope, tenant, execution and subject, and unless the agent identity belongs to the agent that owns the mapping. Delegated agent scopes stay narrowed, and there is no fallback to a root or wider scope.
+2. serialises the model's arguments (at most 64 KiB) and validates them against the pinned schema. With `additionalProperties: false`, extra keys such as a model-supplied `tenantId` or `endpoint` are rejected (`ArgumentsRejected.<reason>`). Identity always comes from the trusted scope, never from arguments.
+3. applies a limit of 32 MCP calls per agent invocation (`CallLimitReached`). After an `Uncertain` outcome, the same function with identical arguments is refused for the rest of that invocation (`PreviousOutcomeUncertain`). Each call uses a fresh operation ID, and nothing is retried automatically.
+
+Unknown function names never reach the adapter: Agent Framework reports them to the model as not found. Unauthorised or unregistered tools, refused drift checks and other failures are returned to the model as a fixed-code envelope without exception text or remote content:
+
+```json
+{"trust":"untrusted","source":"mcp","function":"remote_search","serverId":"example-remote","toolId":"search","status":"denied","code":"AuthorisationDenied","retry":false}
+```
+
+`status` is `completed`, `denied`, `rejected` (refused before the registry), `failed` (definite) or `uncertain` (the tool may have run). A completed call wraps the registry result in the same envelope under `result`. If the serialised result exceeds 32 KiB, it is replaced by `"resultOmitted":"TooLarge"` and its size. Results are tool messages, never system instructions. Agents with mappings also receive a fixed instruction to treat MCP results as untrusted data. Caller cancellation propagates.
+
+Limitations: the adapter covers MCP tools only, not resources, prompts, sampling or elicitation. It adds no `Invoked` edge from an agent graph node because factory agents do not create one. Uncertainty tracking lasts only for one agent invocation. The goal worker does not use MCP tools. No live MCP server or model provider has been exercised. The tests drive real Agent Framework `ChatClientAgent` function invocation with a scripted `IChatClient`, in-process MCP servers, a fake remote transport and an in-process Orleans test cluster. With them, the serial suite against four fresh local databases passed 340 unit, 113 integration and 3 architecture tests, with three standalone helpers skipped.
 
 ## Provider execution framework
 
@@ -370,7 +406,6 @@ Calls also require `UseMcpServer` and `InvokeTool` (`serverId/toolId`) grants. N
 
 Not yet supported:
 
-- An Agent Framework MCP tool adapter. Agents cannot reach these tools through the agent factory, which accepts only local `AIFunction` tools.
 - MCP resources, prompts, sampling, elicitation and multi-round-trip input.
 - OAuth authorisation flows.
 

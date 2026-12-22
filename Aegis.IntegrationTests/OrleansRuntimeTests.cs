@@ -21,7 +21,7 @@ using Orleans.TestingHost;
 
 namespace Aegis.IntegrationTests;
 
-public sealed class OrleansRuntimeTests : IAsyncLifetime
+public sealed partial class OrleansRuntimeTests : IAsyncLifetime
 {
     private readonly InMemoryExecutionGraph _graph = new();
     private readonly InMemoryAuditEventStore _auditStore = new();
