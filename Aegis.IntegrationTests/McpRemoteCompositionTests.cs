@@ -44,9 +44,23 @@ public sealed class McpRemoteCompositionTests
         Assert.Equal(McpRemoteAuthMode.Bearer, server.Registration.AuthMode);
         Assert.Equal("McpSecrets:Remote", server.Registration.CredentialReference);
         Assert.Equal(TimeSpan.FromSeconds(15), server.Registration.Timeout);
+        Assert.False(server.Registration.VerifyToolDefinitions);
         var tool = Assert.Single(server.DiscoverTools());
         Assert.Equal("search", tool.Capability.ToolId);
         Assert.Equal(Schema, tool.Capability.InputSchemaJson);
+    }
+
+    [Fact]
+    public async Task ToolDefinitionVerificationIsOptIn()
+    {
+        var settings = ValidSettings();
+        settings[ServerPrefix + "VerifyToolDefinitions"] = "true";
+        var services = new ServiceCollection();
+        services.AddAegisRemoteMcp(Configuration(settings));
+        await using var provider = services.BuildServiceProvider();
+
+        var server = Assert.IsType<RemoteMcpServer>(Assert.Single(provider.GetServices<IMcpServer>()));
+        Assert.True(server.Registration.VerifyToolDefinitions);
     }
 
     public static TheoryData<string, string> InvalidConfigurations() => new()

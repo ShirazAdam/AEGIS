@@ -18,7 +18,8 @@ public static class McpRemoteComposition
     private static readonly HashSet<string> ServerKeys = new(StringComparer.OrdinalIgnoreCase)
     {
         "ServerId", "Name", "Description", "Endpoint", "ProtocolVersion", "AuthMode", "CredentialReference",
-        "CredentialHeaderName", "AllowPrivateNetwork", "TimeoutSeconds", "MaximumResponseBytes", "Tools"
+        "CredentialHeaderName", "AllowPrivateNetwork", "TimeoutSeconds", "MaximumResponseBytes", "VerifyToolDefinitions",
+        "Tools"
     };
 
     private static readonly HashSet<string> ToolKeys = new(StringComparer.OrdinalIgnoreCase)
@@ -93,7 +94,8 @@ public static class McpRemoteComposition
                     server["CredentialHeaderName"],
                     server.GetValue("AllowPrivateNetwork", false),
                     server.GetValue("TimeoutSeconds", McpRemoteServerRegistration.DefaultTimeoutSeconds),
-                    server.GetValue("MaximumResponseBytes", McpRemoteServerRegistration.DefaultMaximumResponseBytes));
+                    server.GetValue("MaximumResponseBytes", McpRemoteServerRegistration.DefaultMaximumResponseBytes),
+                    server.GetValue("VerifyToolDefinitions", false));
             }
             catch (ArgumentException exception)
             {

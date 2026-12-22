@@ -25,7 +25,7 @@ public static class McpProtocolVersions
 
 /// <summary>
 /// Operator declaration of one remote tool. The input schema is pinned by the operator and never
-/// replaced by a schema advertised by the remote server.
+/// replaced by a schema advertised by the remote server; an opt-in drift check may only compare them.
 /// </summary>
 public sealed record McpRemoteToolDefinition(string ToolId, string Name, string Description, string InputSchemaJson);
 
@@ -59,7 +59,8 @@ public sealed record McpRemoteServerRegistration
         string? credentialHeaderName = null,
         bool allowPrivateNetwork = false,
         int timeoutSeconds = DefaultTimeoutSeconds,
-        int maximumResponseBytes = DefaultMaximumResponseBytes)
+        int maximumResponseBytes = DefaultMaximumResponseBytes,
+        bool verifyToolDefinitions = false)
     {
         Descriptor = descriptor ?? throw new ArgumentNullException(nameof(descriptor));
         Endpoint = McpEndpointPolicy.ValidateEndpoint(endpoint, allowPrivateNetwork);
@@ -137,6 +138,7 @@ public sealed record McpRemoteServerRegistration
         AllowPrivateNetwork = allowPrivateNetwork;
         Timeout = TimeSpan.FromSeconds(timeoutSeconds);
         MaximumResponseBytes = maximumResponseBytes;
+        VerifyToolDefinitions = verifyToolDefinitions;
         Tools = bindings;
     }
 
@@ -150,6 +152,14 @@ public sealed record McpRemoteServerRegistration
     public bool AllowPrivateNetwork { get; }
     public TimeSpan Timeout { get; }
     public int MaximumResponseBytes { get; }
+
+    /// <summary>
+    /// When true, each governed call first reads the server's advertised <c>tools/list</c> and refuses to
+    /// call the tool unless exactly one advertised definition matches the pinned name and input schema.
+    /// The advertised list is only compared, never imported.
+    /// </summary>
+    public bool VerifyToolDefinitions { get; }
+
     public IReadOnlyDictionary<string, McpRemoteToolBinding> Tools { get; }
 
     public static bool IsConfigurationKey(string? value) =>

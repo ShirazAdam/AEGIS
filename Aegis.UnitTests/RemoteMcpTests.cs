@@ -9,7 +9,7 @@ using Aegis.Mcp;
 
 namespace Aegis.UnitTests;
 
-public sealed class RemoteMcpTests
+public sealed partial class RemoteMcpTests
 {
     private const string ServerId = "remote-one";
     private const string ToolId = "search";
@@ -533,7 +533,9 @@ public sealed class RemoteMcpTests
         McpRemoteAuthMode authMode = McpRemoteAuthMode.None,
         string? credentialReference = null,
         string? credentialHeaderName = null,
-        bool allowPrivateNetwork = false) =>
+        bool allowPrivateNetwork = false,
+        bool verifyToolDefinitions = false,
+        int timeoutSeconds = McpRemoteServerRegistration.DefaultTimeoutSeconds) =>
         new(
             new McpServerDescriptor(ServerId, "Remote MCP", "Untrusted remote server description."),
             new Uri(endpoint),
@@ -542,10 +544,12 @@ public sealed class RemoteMcpTests
             authMode,
             credentialReference,
             credentialHeaderName,
-            allowPrivateNetwork);
+            allowPrivateNetwork,
+            timeoutSeconds,
+            verifyToolDefinitions: verifyToolDefinitions);
 
     private static async Task<Fixture> CreateFixture(
-        FakeTransport transport,
+        IMcpTransport transport,
         McpRemoteServerRegistration? registration = null,
         bool allowAgent = true,
         bool allowServer = true,

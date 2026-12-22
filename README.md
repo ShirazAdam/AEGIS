@@ -290,7 +290,7 @@ From API 1.0.12, `AddAegisMcp()` passes any registered `IExecutionGraph` to the 
 
 ### Remote MCP servers
 
-`RemoteMcpServer` adapts one explicitly registered remote server to `IMcpServer`, so every remote call passes through the same registry authorisation, audit and provenance path. The operator declares each tool with a pinned input schema. Aegis never calls `tools/list`, so a server cannot add tools, rename them or relax their schemas. Schemas must use the enforceable subset: `type`, `properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, length/item/property counts, numeric bounds, annotations and `x-mcp-header`. `$ref`, composition, conditionals, patterns, duplicate keywords and unknown keywords are rejected at registration rather than ignored. Arguments are validated before anything is sent; a violation fails definitely with `ArgumentsRejected.<reason>`.
+`RemoteMcpServer` adapts one explicitly registered remote server to `IMcpServer`, so every remote call passes through the same registry authorisation, audit and provenance path. The operator declares each tool with a pinned input schema. Aegis never imports tools from `tools/list`, so a server cannot add tools, rename them or relax their schemas; the opt-in [drift check](#tool-definition-drift-checks) only compares the advertised definition with the pinned one. Schemas must use the enforceable subset: `type`, `properties`, `required`, `additionalProperties`, `items`, `enum`, `const`, length/item/property counts, numeric bounds, annotations and `x-mcp-header`. `$ref`, composition, conditionals, patterns, duplicate keywords and unknown keywords are rejected at registration rather than ignored. Arguments are validated before anything is sent; a violation fails definitely with `ArgumentsRejected.<reason>`.
 
 `McpHttpTransport` implements the Streamable HTTP transport. The default protocol revision is `2026-07-28`: stateless, with request `_meta`, `MCP-Protocol-Version`, `Mcp-Method` and `Mcp-Name` headers, and `x-mcp-header` arguments mirrored into `Mcp-Param-*` headers, using the base64 sentinel for values that are not plain visible ASCII. A server may instead be configured for `2025-11-25` or `2025-06-18`, which use a fresh session per call: `initialize`, `notifications/initialized`, `tools/call`, then a best-effort `DELETE`. There is no automatic version probing or downgrade, and a server that negotiates another revision fails with `ProtocolVersionUnsupported` before the tool is called. Requests carry only the tool name, arguments and protocol metadata. No tenant, subject, agent, execution or operation identifier is sent.
 
@@ -371,8 +371,31 @@ Calls also require `UseMcpServer` and `InvokeTool` (`serverId/toolId`) grants. N
 Not yet supported:
 
 - An Agent Framework MCP tool adapter. Agents cannot reach these tools through the agent factory, which accepts only local `AIFunction` tools.
-- `tools/list` drift detection.
 - MCP resources, prompts, sampling, elicitation and multi-round-trip input.
 - OAuth authorisation flows.
 
-Hosts must still supply trusted identity, scope resolution, explicit policy and durable audit, and must not treat MCP output as trusted context. The tests use an in-process fake transport, stub HTTP handlers and a fake DNS resolver; no live MCP server has been exercised. With them, the serial suite against four fresh local databases passed 304 unit, 103 integration and 3 architecture tests, with two standalone restart helpers skipped.
+Hosts must still supply trusted identity, scope resolution, explicit policy and durable audit, and must not treat MCP output as trusted context. The tests use an in-process fake transport, stub HTTP handlers and a fake DNS resolver; no live MCP server has been exercised. With them, the serial suite against four fresh local databases passed 304 unit, 103 integration and 3 architecture tests, with two standalone restart helpers skipped.
+
+#### Tool-definition drift checks
+
+From API 1.0.14 a server entry may set `"VerifyToolDefinitions": true` (environment variable `Aegis__Mcp__RemoteServers__0__VerifyToolDefinitions=true`). It is off by default, and with it off no `tools/list` request is ever sent and calls behave exactly as before. When it is on, each governed call does the following after agent, server and tool authorisation, argument validation and the mandatory start audit, and before `tools/call`:
+
+1. It sends `tools/list` to the same registered endpoint through the same transport, protocol revision, credential reference and origin, redirect and size safeguards. The stateless `2026-07-28` revision uses `Mcp-Method: tools/list` and request `_meta`. The handshake revisions list within the call's own fresh session, which is then closed as usual. Requests carry no tenant, subject, agent, execution or operation identifier.
+2. It follows `nextCursor` for at most 16 pages and 1,024 advertised tools within one overall deadline equal to `TimeoutSeconds`. Each page is also bounded by `MaximumResponseBytes`.
+3. It requires exactly one advertised tool whose `name` is the pinned `ToolId`, with an `inputSchema` that is JSON-equal to the pinned `InputSchema`. Object property order and equivalent number spellings (`1` and `1.0`) are ignored. Array order, including `required` and `enum`, is significant. Advertised descriptions, titles, annotations and every other tool are ignored.
+
+Any refusal happens before `tools/call` is sent, so it is a definite `Failed` outcome. The audit and `Evidence` node record `Failed.<code>`:
+
+| Code | Cause |
+| --- | --- |
+| `ToolDefinitionDrift.Missing` | No advertised tool has the pinned name. |
+| `ToolDefinitionDrift.Duplicate` | The pinned name is advertised more than once, on one page or across pages. |
+| `ToolDefinitionDrift.Ambiguous` | Another tool's name differs from the pinned name only by case. |
+| `ToolDefinitionDrift.SchemaMismatch` | The advertised input schema differs from the pinned schema, for example a relaxed bound or an extra property. |
+| `ToolList.Malformed`, `ToolList.CursorRepeated`, `ToolList.TooManyPages`, `ToolList.TooLarge` | Invalid list shape or cursor, a cursor loop, more than 16 pages or more than 1,024 tools. |
+| `ToolList.ResponseRejected`, `ToolList.ResponseMissing`, `ToolList.ServerRequestRejected`, `ToolList.RemoteError<code>` | Invalid JSON-RPC envelope, no response, a server-initiated request or a JSON-RPC error (for example a server without `tools/list`). |
+| `ToolList.<transport code>`, `ToolList.Timeout`, `ToolList.Cancelled` | A transport failure, the overall listing deadline or caller cancellation. |
+
+Nothing from the advertised list is stored, trusted or used as configuration: endpoints, tool sets, descriptions and schemas still come only from operator configuration. Unauthorised calls and arguments rejected by the pinned schema send no remote request at all. The check runs for every call and is not cached. It proves only what the server advertised at that moment, not how the server will behave: a server could still advertise one schema and enforce another, or change between the list and the call. Each checked call costs one or more extra round trips (three or more requests in total for the handshake revisions).
+
+The drift tests use an in-process fake transport only. With them, the serial suite against four fresh local databases passed 340 unit, 108 integration and 3 architecture tests, with three standalone helpers skipped.

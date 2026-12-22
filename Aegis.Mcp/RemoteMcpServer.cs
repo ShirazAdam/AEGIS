@@ -4,12 +4,21 @@ namespace Aegis.Mcp;
 
 /// <summary>
 /// An explicitly registered remote MCP server. Tools are declared by the operator with pinned input
-/// schemas; the remote server is never asked to enumerate tools, so a compromised or changed server
-/// cannot add tools, rename them or relax their schemas. Invocations run only through
-/// <see cref="McpRegistry"/>, which applies agent, server and per-tool authorisation, audit and provenance.
+/// schemas; tools advertised by the server are never imported, so a compromised or changed server
+/// cannot add tools, rename them or relax their schemas. With
+/// <see cref="McpRemoteServerRegistration.VerifyToolDefinitions"/> enabled, each call first compares the
+/// advertised <c>tools/list</c> definition with the pinned one and refuses to call on any drift.
+/// Invocations run only through <see cref="McpRegistry"/>, which applies agent, server and per-tool
+/// authorisation, audit and provenance before anything is sent.
 /// </summary>
 public sealed class RemoteMcpServer : IMcpServer
 {
+    /// <summary>Maximum <c>tools/list</c> pages read by one drift check.</summary>
+    public const int MaximumToolListPages = 16;
+
+    /// <summary>Maximum advertised tools inspected by one drift check.</summary>
+    public const int MaximumListedTools = 1_024;
+
     private readonly IReadOnlyList<IMcpTool> _tools;
 
     public RemoteMcpServer(McpRemoteServerRegistration registration, IMcpTransport transport)
@@ -36,8 +45,12 @@ internal sealed class RemoteMcpTool(
     IMcpTransport transport) : IMcpTool
 {
     public const int MaximumProjectedContentItems = 256;
+    private const int MaximumToolListPages = RemoteMcpServer.MaximumToolListPages;
+    private const int MaximumListedTools = RemoteMcpServer.MaximumListedTools;
+    private const int MaximumCursorLength = 1_024;
     private const long InitialiseRequestId = 1;
     private const long CallRequestId = 2;
+    private const long FirstListRequestId = 3;
     private const string ClientName = "Aegis";
 
     private static readonly string ClientVersion =
@@ -92,6 +105,20 @@ internal sealed class RemoteMcpTool(
             {
                 metadata["Mcp-Param-" + header.HeaderName] = McpHeaderValue.Encode(value);
             }
+        }
+
+        if (registration.VerifyToolDefinitions)
+        {
+            await VerifyToolDefinitionAsync(
+                context,
+                new Dictionary<string, string>(StringComparer.Ordinal)
+                {
+                    ["MCP-Protocol-Version"] = registration.ProtocolVersion,
+                    ["Mcp-Method"] = "tools/list"
+                },
+                sessionId: null,
+                includeMeta: true,
+                cancellationToken);
         }
 
         var response = await SendCallAsync(context, CreateCallBody(arguments, includeMeta: true), metadata, null, cancellationToken);
@@ -158,6 +185,11 @@ internal sealed class RemoteMcpTool(
                 throw Failure(context, McpToolOutcome.Failed, exception.Code, "The MCP session could not be initialised; the tool was not called.", exception);
             }
 
+            if (registration.VerifyToolDefinitions)
+            {
+                await VerifyToolDefinitionAsync(context, sessionMetadata, sessionId, includeMeta: false, cancellationToken);
+            }
+
             var response = await SendCallAsync(context, CreateCallBody(arguments, includeMeta: false), sessionMetadata, sessionId, cancellationToken);
             return ProjectResult(context, response);
         }
@@ -169,6 +201,149 @@ internal sealed class RemoteMcpTool(
             }
         }
     }
+
+    /// <summary>
+    /// Reads every page of the server's advertised <c>tools/list</c> and requires exactly one entry whose
+    /// name is the pinned tool identifier and whose <c>inputSchema</c> is JSON-equal (ignoring object
+    /// property order) to the pinned schema. Descriptions and every other advertised tool are ignored and
+    /// nothing is imported. Any refusal happens before <c>tools/call</c> is sent, so it is a definite failure.
+    /// </summary>
+    private async ValueTask VerifyToolDefinitionAsync(
+        McpExecutionContext context,
+        IReadOnlyDictionary<string, string> metadata,
+        string? sessionId,
+        bool includeMeta,
+        CancellationToken cancellationToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(registration.Timeout);
+        var toolId = binding.Capability.ToolId;
+        var cursors = new HashSet<string>(StringComparer.Ordinal);
+        string? cursor = null;
+        JsonElement? advertisedSchema = null;
+        var listed = 0;
+        for (var page = 0; ; page++)
+        {
+            if (cancellationToken.IsCancellationRequested)
+            {
+                throw DriftFailure(context, "ToolList.Cancelled");
+            }
+
+            if (page >= MaximumToolListPages)
+            {
+                throw DriftFailure(context, "ToolList.TooManyPages");
+            }
+
+            var requestId = FirstListRequestId + page;
+            McpTransportResponse response;
+            try
+            {
+                response = await transport.SendAsync(
+                    new McpTransportRequest(
+                        registration.ServerId,
+                        McpTransportOperation.Send,
+                        CreateListBody(requestId, cursor, includeMeta),
+                        metadata,
+                        sessionId),
+                    deadline.Token);
+            }
+            catch (McpTransportException exception)
+            {
+                throw DriftFailure(context, "ToolList." + exception.Code, exception);
+            }
+            catch (OperationCanceledException exception)
+            {
+                // The tool has not been called, so cancellation and the deadline are definite refusals.
+                throw DriftFailure(
+                    context,
+                    cancellationToken.IsCancellationRequested ? "ToolList.Cancelled" : "ToolList.Timeout",
+                    exception);
+            }
+
+            using var document = ReadFinalResponse(context, response, requestId, McpToolOutcome.Failed, "ToolList.");
+            var result = document.RootElement.GetProperty("result");
+            if (!result.TryGetProperty("tools", out var tools) || tools.ValueKind != JsonValueKind.Array)
+            {
+                throw DriftFailure(context, "ToolList.Malformed");
+            }
+
+            foreach (var tool in tools.EnumerateArray())
+            {
+                if (++listed > MaximumListedTools)
+                {
+                    throw DriftFailure(context, "ToolList.TooLarge");
+                }
+
+                if (tool.ValueKind != JsonValueKind.Object ||
+                    !tool.TryGetProperty("name", out var name) ||
+                    name.ValueKind != JsonValueKind.String)
+                {
+                    throw DriftFailure(context, "ToolList.Malformed");
+                }
+
+                var advertisedName = name.GetString()!;
+                if (StringComparer.Ordinal.Equals(advertisedName, toolId))
+                {
+                    if (advertisedSchema is not null)
+                    {
+                        throw DriftFailure(context, "ToolDefinitionDrift.Duplicate");
+                    }
+
+                    if (!tool.TryGetProperty("inputSchema", out var schema) || schema.ValueKind != JsonValueKind.Object)
+                    {
+                        throw DriftFailure(context, "ToolList.Malformed");
+                    }
+
+                    advertisedSchema = schema.Clone();
+                }
+                else if (StringComparer.OrdinalIgnoreCase.Equals(advertisedName, toolId))
+                {
+                    throw DriftFailure(context, "ToolDefinitionDrift.Ambiguous");
+                }
+            }
+
+            if (!result.TryGetProperty("nextCursor", out var next) || next.ValueKind == JsonValueKind.Null)
+            {
+                break;
+            }
+
+            if (next.ValueKind != JsonValueKind.String ||
+                next.GetString() is not { Length: > 0 and <= MaximumCursorLength } nextCursor ||
+                nextCursor.Any(char.IsControl))
+            {
+                throw DriftFailure(context, "ToolList.Malformed");
+            }
+
+            if (!cursors.Add(nextCursor))
+            {
+                throw DriftFailure(context, "ToolList.CursorRepeated");
+            }
+
+            cursor = nextCursor;
+        }
+
+        if (advertisedSchema is not { } advertised)
+        {
+            throw DriftFailure(context, "ToolDefinitionDrift.Missing");
+        }
+
+        using var pinned = JsonDocument.Parse(binding.InputSchema.Json);
+        if (!JsonElement.DeepEquals(pinned.RootElement, advertised))
+        {
+            throw DriftFailure(context, "ToolDefinitionDrift.SchemaMismatch");
+        }
+    }
+
+    private static McpToolInvocationException DriftFailure(
+        McpExecutionContext context,
+        string code,
+        Exception? innerException = null) =>
+        Failure(
+            context,
+            McpToolOutcome.Failed,
+            code,
+            "The MCP server's advertised tool definition could not be verified against the pinned definition; the tool was not called.",
+            innerException);
 
     private async ValueTask CloseSessionAsync(string sessionId)
     {
@@ -234,7 +409,8 @@ internal sealed class RemoteMcpTool(
         McpExecutionContext context,
         McpTransportResponse response,
         long requestId,
-        McpToolOutcome invalidOutcome)
+        McpToolOutcome invalidOutcome,
+        string codePrefix = "")
     {
         JsonDocument? final = null;
         try
@@ -248,7 +424,7 @@ internal sealed class RemoteMcpTool(
                 }
                 catch (JsonException exception)
                 {
-                    throw Failure(context, invalidOutcome, "ResponseRejected", InvalidResponseMessage, exception);
+                    throw Failure(context, invalidOutcome, codePrefix + "ResponseRejected", InvalidResponseMessage, exception);
                 }
 
                 var root = document.RootElement;
@@ -258,7 +434,7 @@ internal sealed class RemoteMcpTool(
                     version.GetString() != "2.0")
                 {
                     document.Dispose();
-                    throw Failure(context, invalidOutcome, "ResponseRejected", InvalidResponseMessage);
+                    throw Failure(context, invalidOutcome, codePrefix + "ResponseRejected", InvalidResponseMessage);
                 }
 
                 var hasId = root.TryGetProperty("id", out var id);
@@ -267,7 +443,7 @@ internal sealed class RemoteMcpTool(
                     document.Dispose();
                     if (hasId)
                     {
-                        throw Failure(context, invalidOutcome, "ServerRequestRejected", InvalidResponseMessage);
+                        throw Failure(context, invalidOutcome, codePrefix + "ServerRequestRejected", InvalidResponseMessage);
                     }
 
                     continue;
@@ -279,7 +455,7 @@ internal sealed class RemoteMcpTool(
                     responseId != requestId || hasResult == hasError || final is not null)
                 {
                     document.Dispose();
-                    throw Failure(context, invalidOutcome, "ResponseRejected", InvalidResponseMessage);
+                    throw Failure(context, invalidOutcome, codePrefix + "ResponseRejected", InvalidResponseMessage);
                 }
 
                 if (hasError)
@@ -288,24 +464,24 @@ internal sealed class RemoteMcpTool(
                                error.TryGetProperty("code", out var errorCode) &&
                                errorCode.ValueKind == JsonValueKind.Number &&
                                errorCode.TryGetInt32(out var number)
-                        ? "RemoteError" + number.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                        ? codePrefix + "RemoteError" + number.ToString(System.Globalization.CultureInfo.InvariantCulture)
                         : null;
                     document.Dispose();
                     throw code is null
-                        ? Failure(context, invalidOutcome, "ResponseRejected", InvalidResponseMessage)
+                        ? Failure(context, invalidOutcome, codePrefix + "ResponseRejected", InvalidResponseMessage)
                         : Failure(context, McpToolOutcome.Failed, code, "The MCP server returned a protocol error.");
                 }
 
                 if (result.ValueKind != JsonValueKind.Object)
                 {
                     document.Dispose();
-                    throw Failure(context, invalidOutcome, "ResponseRejected", InvalidResponseMessage);
+                    throw Failure(context, invalidOutcome, codePrefix + "ResponseRejected", InvalidResponseMessage);
                 }
 
                 final = document;
             }
 
-            return final ?? throw Failure(context, invalidOutcome, "ResponseMissing", InvalidResponseMessage);
+            return final ?? throw Failure(context, invalidOutcome, codePrefix + "ResponseMissing", InvalidResponseMessage);
         }
         catch
         {
@@ -416,6 +592,38 @@ internal sealed class RemoteMcpTool(
             writer.WriteString("name", binding.Capability.ToolId);
             writer.WritePropertyName("arguments");
             arguments.WriteTo(writer);
+            if (includeMeta)
+            {
+                writer.WriteStartObject("_meta");
+                writer.WriteString("io.modelcontextprotocol/protocolVersion", registration.ProtocolVersion);
+                writer.WriteStartObject("io.modelcontextprotocol/clientCapabilities");
+                writer.WriteEndObject();
+                WriteClientInfo(writer, "io.modelcontextprotocol/clientInfo");
+                writer.WriteEndObject();
+            }
+
+            writer.WriteEndObject();
+            writer.WriteEndObject();
+        }
+
+        return buffer.ToArray();
+    }
+
+    private byte[] CreateListBody(long requestId, string? cursor, bool includeMeta)
+    {
+        using var buffer = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(buffer))
+        {
+            writer.WriteStartObject();
+            writer.WriteString("jsonrpc", "2.0");
+            writer.WriteNumber("id", requestId);
+            writer.WriteString("method", "tools/list");
+            writer.WriteStartObject("params");
+            if (cursor is not null)
+            {
+                writer.WriteString("cursor", cursor);
+            }
+
             if (includeMeta)
             {
                 writer.WriteStartObject("_meta");
