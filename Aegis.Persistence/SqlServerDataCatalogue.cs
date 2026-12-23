@@ -12,7 +12,7 @@ namespace Aegis.Persistence;
 /// lineage only; it never stores endpoints, credentials or source row values. Every write attempt
 /// appends a hash-chained audit event in the same transaction as the metadata change.
 /// </summary>
-public sealed class SqlServerDataCatalogue : IDurableDataCatalogue
+public sealed partial class SqlServerDataCatalogue : IDurableDataCatalogue, IDataDiscoveryRunStore
 {
     private const int RowsPerInsert = 100;
     private readonly string _connectionString;
@@ -46,7 +46,6 @@ public sealed class SqlServerDataCatalogue : IDurableDataCatalogue
         }
 
         DataCatalogueContent.ValidateForStorage(asset);
-        var contentSha256 = DataCatalogueContent.ComputeSha256(asset);
         cancellationToken.ThrowIfCancellationRequested();
 
         await using var connection = new SqlConnection(_connectionString);
@@ -55,20 +54,31 @@ public sealed class SqlServerDataCatalogue : IDurableDataCatalogue
             IsolationLevel.ReadCommitted,
             cancellationToken);
 
-        var source = asset.Source;
-        string? existingKind = null;
-        await using (var sourceCommand = new SqlCommand(
+        var (existingKind, _) = await LockSourceAsync(connection, transaction, context.TenantId, asset.Source, cancellationToken);
+        await using (var busy = DiscoveryCommand(connection, transaction, context, asset.Source,
             """
-            SELECT SourceKind FROM dbo.DataCatalogueSources WITH (UPDLOCK, HOLDLOCK)
-            WHERE TenantId = @TenantId AND ConnectorId = @ConnectorId AND SourceId = @SourceId;
-            """,
-            connection,
-            transaction))
+            SELECT 1 FROM dbo.DataDiscoveryRuns
+            WHERE TenantId = @TenantId AND ConnectorId = @ConnectorId AND SourceId = @SourceId
+              AND SourceKind = @SourceKind AND Status = 'Running' AND LeaseUntil > SYSUTCDATETIME();
+            """))
         {
-            BindSource(sourceCommand, asset.TenantId, source);
-            existingKind = await sourceCommand.ExecuteScalarAsync(cancellationToken) as string;
+            if (await busy.ExecuteScalarAsync(cancellationToken) is not null)
+            {
+                throw new InvalidOperationException("A governed discovery attempt is active for this source.");
+            }
         }
 
+        var result = await UpsertLockedAsync(connection, transaction, context, asset, expectedVersion, existingKind, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return result;
+    }
+
+    private static async Task<DataCatalogueWriteResult> UpsertLockedAsync(
+        SqlConnection connection, SqlTransaction transaction, DataCatalogueWriteContext context,
+        IDataAsset asset, long? expectedVersion, string? existingKind, CancellationToken cancellationToken)
+    {
+        var source = asset.Source;
+        var contentSha256 = DataCatalogueContent.ComputeSha256(asset);
         (long Version, string Hash, string ConnectorId, string SourceId, string SourceKind)? current = null;
         await using (var assetCommand = new SqlCommand(
             """
@@ -165,7 +175,6 @@ public sealed class SqlServerDataCatalogue : IDurableDataCatalogue
                 DateTimeOffset.UtcNow,
                 attributes),
             cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
         return new DataCatalogueWriteResult(asset.Id, outcome, version, contentSha256);
     }
 
@@ -206,7 +215,7 @@ public sealed class SqlServerDataCatalogue : IDurableDataCatalogue
             SELECT AssetId, ConnectorId, SourceId, SourceKind, Name, Description, SemanticDescription,
                    BusinessMeaning, Owner, Classification, DiscoveryStatus, ProvenanceMethod, ObservedAt, Confidence
             FROM dbo.DataCatalogueAssets
-            WHERE TenantId = @TenantId AND AssetId IN ({idList});
+            WHERE TenantId = @TenantId AND AssetId IN ({idList}) AND StaleSinceRunId IS NULL;
             SELECT AssetId, FieldId, Name, DataType, Description, BusinessMeaning, Classification,
                    ProvenanceMethod, ObservedAt, Confidence
             FROM dbo.DataCatalogueFields
@@ -328,12 +337,21 @@ public sealed class SqlServerDataCatalogue : IDurableDataCatalogue
             .ToArray());
     }
 
-    public async ValueTask<DataCataloguePage> ListAssetsAsync(
+    public ValueTask<DataCataloguePage> ListAssetsAsync(
         Guid tenantId,
         DataSourceReference source,
         Guid? after,
         int pageSize,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        ListAssetsCoreAsync(tenantId, source, after, pageSize, staleOnly: false, cancellationToken);
+
+    public ValueTask<DataCataloguePage> ListStaleAssetsAsync(
+        Guid tenantId, DataSourceReference source, Guid? after, int pageSize, CancellationToken cancellationToken) =>
+        ListAssetsCoreAsync(tenantId, source, after, pageSize, staleOnly: true, cancellationToken);
+
+    private async ValueTask<DataCataloguePage> ListAssetsCoreAsync(
+        Guid tenantId, DataSourceReference source, Guid? after, int pageSize, bool staleOnly,
+        CancellationToken cancellationToken)
     {
         if (tenantId == Guid.Empty)
         {
@@ -357,16 +375,19 @@ public sealed class SqlServerDataCatalogue : IDurableDataCatalogue
         await connection.OpenAsync(cancellationToken);
         await using var command = new SqlCommand(
             """
-            SELECT TOP (@Take) AssetId, Name, Classification, DiscoveryStatus, FieldCount, LineageCount, Version, UpdatedAt
+            SELECT TOP (@Take) AssetId, Name, Classification, DiscoveryStatus, FieldCount, LineageCount, Version, UpdatedAt,
+                LastSeenAt, LastSeenRunId, StaleSinceRunId
             FROM dbo.DataCatalogueAssets
             WHERE TenantId = @TenantId AND ConnectorId = @ConnectorId AND SourceId = @SourceId
               AND SourceKind = @SourceKind AND (@After IS NULL OR AssetId > @After)
+              AND ((@StaleOnly = 0 AND StaleSinceRunId IS NULL) OR (@StaleOnly = 1 AND StaleSinceRunId IS NOT NULL))
             ORDER BY AssetId;
             """,
             connection);
         BindSource(command, tenantId, source);
         command.Parameters.Add("@SourceKind", SqlDbType.VarChar, 32).Value = source.Kind.ToString();
         command.Parameters.Add("@Take", SqlDbType.Int).Value = pageSize + 1;
+        command.Parameters.Add("@StaleOnly", SqlDbType.Bit).Value = staleOnly;
         command.Parameters.Add("@After", SqlDbType.UniqueIdentifier).Value = after.HasValue ? after.Value : DBNull.Value;
         var items = new List<DataCatalogueAssetSummary>(pageSize + 1);
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
@@ -382,7 +403,10 @@ public sealed class SqlServerDataCatalogue : IDurableDataCatalogue
                     reader.GetInt32(4),
                     reader.GetInt32(5),
                     reader.GetInt64(6),
-                    reader.GetDateTimeOffset(7)));
+                    reader.GetDateTimeOffset(7),
+                    reader.IsDBNull(8) ? null : reader.GetDateTimeOffset(8),
+                    reader.IsDBNull(9) ? null : reader.GetGuid(9),
+                    reader.IsDBNull(10) ? null : reader.GetGuid(10)));
             }
         }
 

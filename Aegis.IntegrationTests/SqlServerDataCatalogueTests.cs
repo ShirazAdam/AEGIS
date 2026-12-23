@@ -10,7 +10,7 @@ using Microsoft.Data.SqlClient;
 namespace Aegis.IntegrationTests;
 
 [Collection(SqlServerExecutionGraphCollection.Name)]
-public sealed class SqlServerDataCatalogueTests
+public sealed partial class SqlServerDataCatalogueTests
 {
     private const string ConnectionStringVariable = "AEGIS_SQLSERVER_CONNECTION_STRING";
     private const string SubjectId = "catalogue-user";
@@ -181,6 +181,19 @@ public sealed class SqlServerDataCatalogueTests
                 (await auditStore.GetExecutionEventsAsync(tenantId, discoverer.ExecutionId))
                     .Where(auditEvent => auditEvent.Name == "DataCatalogueWrite")
                     .Select(auditEvent => auditEvent.Attributes["outcome"]));
+
+            var (lifecycle, lifecycleExecution) = await DiscoveryManagerAsync(tenantId, [source], store, auditStore, connector);
+            var seeded = Asset(tenantId, source, Guid.NewGuid(), "Previously catalogued", null);
+            await store.UpsertAssetAsync(Context(tenantId, lifecycleExecution), seeded, null);
+            var run = await ExecuteRunAsync(lifecycle, request.Scope, source);
+            Assert.Equal((DataDiscoveryRunStatus.Partial, "AuthorityNotEstablished", 2, 0),
+                (run.Status, run.ReasonCode, run.SeenAssets, run.StaledAssets));
+            Assert.Empty((await lifecycle.ListStaleAsync(request.Scope, source)).Items);
+            Assert.DoesNotContain(sentinel, await ReadTenantCatalogueTextAsync(connectionString, tenantId), StringComparison.Ordinal);
+            Assert.DoesNotContain("Probe:Database", await ReadTenantCatalogueTextAsync(connectionString, tenantId), StringComparison.Ordinal);
+            Assert.DoesNotContain((await auditStore.GetExecutionEventsAsync(tenantId, lifecycleExecution))
+                .SelectMany(auditEvent => auditEvent.Attributes.Values),
+                value => value.Contains(sentinel, StringComparison.Ordinal) || value.Contains("Probe:Database", StringComparison.Ordinal));
         }
         finally
         {
@@ -297,7 +310,7 @@ public sealed class SqlServerDataCatalogueTests
         var text = new StringBuilder();
         await using var connection = new SqlConnection(connectionString);
         await connection.OpenAsync();
-        foreach (var table in new[] { "DataCatalogueSources", "DataCatalogueAssets", "DataCatalogueFields", "DataCatalogueLineage" })
+        foreach (var table in new[] { "DataCatalogueSources", "DataCatalogueAssets", "DataCatalogueFields", "DataCatalogueLineage", "DataDiscoveryRuns" })
         {
             await using var command = new SqlCommand($"SELECT * FROM dbo.{table} WHERE TenantId = @TenantId;", connection);
             command.Parameters.AddWithValue("@TenantId", tenantId);

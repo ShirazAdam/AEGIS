@@ -39,11 +39,12 @@ public static class DataCatalogueComposition
         if (string.IsNullOrWhiteSpace(connectionString))
         {
             throw new InvalidOperationException(
-                "Set ConnectionStrings:ExecutionGraph and apply migration 015 before enabling the durable data catalogue.");
+                "Set ConnectionStrings:ExecutionGraph and apply migration 016 before enabling the durable data catalogue.");
         }
 
         var sources = ReadSqlServerSources(configuration, sourcesSection);
-        services.AddSingleton<IDurableDataCatalogue>(_ => new SqlServerDataCatalogue(connectionString));
+        services.AddSingleton(_ => new SqlServerDataCatalogue(connectionString));
+        services.AddSingleton<IDurableDataCatalogue>(provider => provider.GetRequiredService<SqlServerDataCatalogue>());
         services.AddSingleton(provider => new GovernanceDataAuthorisation(
             provider.GetRequiredService<ICurrentExecutionScopeAccessor>(),
             provider.GetRequiredService<IAuthorisationService>(),
@@ -61,6 +62,12 @@ public static class DataCatalogueComposition
             provider.GetServices<IDataConnector>(),
             provider.GetRequiredService<IDataCatalogue>(),
             provider.GetRequiredService<IDataAccessAuthoriser>()));
+        services.AddSingleton<IGovernedDataDiscovery>(provider => new GovernedDataDiscovery(
+            provider.GetServices<IDataConnector>(),
+            provider.GetRequiredService<SqlServerDataCatalogue>(),
+            provider.GetRequiredService<ICurrentExecutionScopeAccessor>(),
+            provider.GetRequiredService<IExecutionScopedDataAccessAuthoriser>(),
+            provider.GetRequiredService<IAuthorisationService>()));
         services.AddSingleton<IDataContextProvider>(provider => new MetadataDataContextProvider(
             provider.GetRequiredService<IDataCatalogue>(),
             provider.GetRequiredService<GovernanceDataAuthorisation>()));

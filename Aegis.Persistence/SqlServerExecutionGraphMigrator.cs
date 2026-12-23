@@ -23,7 +23,8 @@ public sealed class SqlServerExecutionGraphMigrator
         new("012_ProviderOperationSeals", "Aegis.Persistence.Migrations.012_ProviderOperationSeals.sql"),
         new("013_EncryptionKeyLifecycle", "Aegis.Persistence.Migrations.013_EncryptionKeyLifecycle.sql"),
         new("014_GraphOutboxPolicies", "Aegis.Persistence.Migrations.014_GraphOutboxPolicies.sql"),
-        new("015_DataCatalogue", "Aegis.Persistence.Migrations.015_DataCatalogue.sql")
+        new("015_DataCatalogue", "Aegis.Persistence.Migrations.015_DataCatalogue.sql"),
+        new("016_DataDiscoveryRuns", "Aegis.Persistence.Migrations.016_DataDiscoveryRuns.sql")
     ];
     public static IReadOnlyList<string> ExpectedMigrationIds { get; } =
         Array.AsReadOnly(Migrations.Select(migration => migration.Id).ToArray());

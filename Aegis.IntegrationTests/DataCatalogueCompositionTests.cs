@@ -30,6 +30,7 @@ public sealed class DataCatalogueCompositionTests
         Assert.DoesNotContain(services, descriptor =>
             descriptor.ServiceType == typeof(IDurableDataCatalogue) ||
             descriptor.ServiceType == typeof(IDataCatalogue) ||
+            descriptor.ServiceType == typeof(IGovernedDataDiscovery) ||
             descriptor.ServiceType == typeof(IDataContextProvider) ||
             descriptor.ServiceType == typeof(IDataConnector));
     }
@@ -45,6 +46,7 @@ public sealed class DataCatalogueCompositionTests
         Assert.IsType<GovernedDataCatalogue>(catalogue);
         Assert.IsType<MetadataDataContextProvider>(provider.GetRequiredService<IDataContextProvider>());
         Assert.IsType<DataDiscoveryService>(provider.GetRequiredService<IDataDiscoveryService>());
+        Assert.IsType<GovernedDataDiscovery>(provider.GetRequiredService<IGovernedDataDiscovery>());
         var connector = Assert.IsType<SqlServerMetadataConnector>(Assert.Single(provider.GetServices<IDataConnector>()));
         Assert.Equal(SqlServerMetadataConnector.DefaultConnectorId, connector.ConnectorId);
         var source = new DataSourceReference(SqlServerMetadataConnector.DefaultConnectorId, "sales", DataSourceKind.SqlServer);

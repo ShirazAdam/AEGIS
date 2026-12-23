@@ -95,6 +95,10 @@ public sealed record DataCatalogueAssetSummary
     public int LineageCount { get; }
     public long Version { get; }
     public DateTimeOffset UpdatedAt { get; }
+    public DateTimeOffset? LastSeenAt { get; }
+    public Guid? LastSeenRunId { get; }
+    public Guid? StaleSinceRunId { get; }
+    public bool IsStale => StaleSinceRunId.HasValue;
 
     public DataCatalogueAssetSummary(
         Guid assetId,
@@ -105,7 +109,10 @@ public sealed record DataCatalogueAssetSummary
         int fieldCount,
         int lineageCount,
         long version,
-        DateTimeOffset updatedAt)
+        DateTimeOffset updatedAt,
+        DateTimeOffset? lastSeenAt = null,
+        Guid? lastSeenRunId = null,
+        Guid? staleSinceRunId = null)
     {
         if (assetId == Guid.Empty || version < 1 || fieldCount < 0 || lineageCount < 0)
         {
@@ -127,6 +134,9 @@ public sealed record DataCatalogueAssetSummary
         LineageCount = lineageCount;
         Version = version;
         UpdatedAt = updatedAt.ToUniversalTime();
+        LastSeenAt = lastSeenAt?.ToUniversalTime();
+        LastSeenRunId = lastSeenRunId;
+        StaleSinceRunId = staleSinceRunId;
     }
 }
 

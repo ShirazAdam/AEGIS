@@ -166,6 +166,7 @@ public sealed class SqlServerMetadataConnector : IDataConnector
                     source,
                     registration,
                     connectionString,
+                    Math.Min(registration.MaximumAssets, request.MaximumAssetsPerSource ?? registration.MaximumAssets),
                     cancellationToken));
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -190,6 +191,7 @@ public sealed class SqlServerMetadataConnector : IDataConnector
         DataSourceReference source,
         SqlServerMetadataSource registration,
         string connectionString,
+        int maximumAssets,
         CancellationToken cancellationToken)
     {
         var observedAt = _timeProvider.GetUtcNow();
@@ -238,7 +240,7 @@ public sealed class SqlServerMetadataConnector : IDataConnector
         {
             CommandTimeout = CommandTimeoutSeconds
         };
-        command.Parameters.Add("@Take", SqlDbType.Int).Value = registration.MaximumAssets + 1;
+        command.Parameters.Add("@Take", SqlDbType.Int).Value = maximumAssets + 1;
         for (var index = 0; index < registration.Schemas.Count; index++)
         {
             command.Parameters.Add($"@Schema{index}", SqlDbType.NVarChar, 128).Value = registration.Schemas[index];
@@ -282,8 +284,8 @@ public sealed class SqlServerMetadataConnector : IDataConnector
             }
         }
 
-        var truncated = objects.Count > registration.MaximumAssets;
-        var selected = objects.Take(registration.MaximumAssets).ToArray();
+        var truncated = objects.Count > maximumAssets;
+        var selected = objects.Take(maximumAssets).ToArray();
         var assetIds = selected.ToDictionary(
             item => item.ObjectId,
             item => StableId(tenantId, source, "asset", item.Schema, item.Name));

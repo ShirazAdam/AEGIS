@@ -13,10 +13,14 @@ public sealed class DataDiscoveryService : IDataDiscoveryService
         IDataCatalogue catalogue,
         IDataAccessAuthoriser authoriser)
     {
-        ArgumentNullException.ThrowIfNull(connectors);
         _catalogue = catalogue ?? throw new ArgumentNullException(nameof(catalogue));
         _authoriser = authoriser ?? throw new ArgumentNullException(nameof(authoriser));
+        _connectors = BuildConnectorMap(connectors);
+    }
 
+    internal static IReadOnlyDictionary<string, IDataConnector> BuildConnectorMap(IEnumerable<IDataConnector> connectors)
+    {
+        ArgumentNullException.ThrowIfNull(connectors);
         var connectorMap = new Dictionary<string, IDataConnector>(StringComparer.Ordinal);
         foreach (var connector in connectors)
         {
@@ -32,7 +36,7 @@ public sealed class DataDiscoveryService : IDataDiscoveryService
             }
         }
 
-        _connectors = connectorMap;
+        return connectorMap;
     }
 
     public async ValueTask<DataDiscoveryResult> DiscoverAsync(

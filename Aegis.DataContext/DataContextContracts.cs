@@ -480,11 +480,16 @@ public sealed record DataConnectorDiscoveryRequest
 {
     public DataAccessScope Scope { get; }
     public IReadOnlyList<DataSourceReference> Sources { get; }
+    public int? MaximumAssetsPerSource { get; }
 
-    public DataConnectorDiscoveryRequest(DataAccessScope scope, IEnumerable<DataSourceReference> sources)
+    public DataConnectorDiscoveryRequest(DataAccessScope scope, IEnumerable<DataSourceReference> sources,
+        int? maximumAssetsPerSource = null)
     {
         Scope = scope ?? throw new ArgumentNullException(nameof(scope));
         Sources = DataContextValidation.Snapshot(sources);
+        MaximumAssetsPerSource = maximumAssetsPerSource is > 0 or null
+            ? maximumAssetsPerSource
+            : throw new ArgumentOutOfRangeException(nameof(maximumAssetsPerSource));
         if (Sources.Count == 0)
         {
             throw new ArgumentException("At least one authorised source is required.", nameof(sources));
@@ -498,12 +503,18 @@ public sealed record DataConnectorDiscoveryResult
     public DataDiscoveryStatus Status { get; }
     public IReadOnlyList<IDataAsset> Assets { get; }
     public IReadOnlyList<DataDiscoveryIssue> Issues { get; }
+    /// <summary>
+    /// An operator-pinned, non-secret identity for a complete and consistent enumeration of the
+    /// exact source and its immutable coverage. Omit when coverage or visibility is uncertain.
+    /// </summary>
+    public Guid? AuthorityId { get; }
 
     public DataConnectorDiscoveryResult(
         DataSourceReference source,
         DataDiscoveryStatus status,
         IEnumerable<IDataAsset>? assets = null,
-        IEnumerable<DataDiscoveryIssue>? issues = null)
+        IEnumerable<DataDiscoveryIssue>? issues = null,
+        Guid? authorityId = null)
     {
         Source = source ?? throw new ArgumentNullException(nameof(source));
         if (!Enum.IsDefined(status))
@@ -514,6 +525,12 @@ public sealed record DataConnectorDiscoveryResult
         Status = status;
         Assets = DataContextValidation.Snapshot(assets);
         Issues = DataContextValidation.Snapshot(issues);
+        if (authorityId == Guid.Empty || (authorityId.HasValue && status != DataDiscoveryStatus.Complete))
+        {
+            throw new ArgumentException("Only a complete enumeration may declare an authority identity.", nameof(authorityId));
+        }
+
+        AuthorityId = authorityId;
         if (Assets.Any(asset => asset is null))
         {
             throw new ArgumentException("Discovery assets must not contain null entries.", nameof(assets));
