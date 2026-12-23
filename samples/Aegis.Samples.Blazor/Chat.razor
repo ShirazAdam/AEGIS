@@ -1,0 +1,88 @@
+@inject SampleApi Api
+
+<label for="role">Role</label>
+<select id="role" @bind="_role" disabled="@_busy">
+    @foreach (var role in _roles)
+    {
+        <option value="@role.Role">@role.Role</option>
+    }
+</select>
+<label for="classification">Classification</label>
+<select id="classification" @bind="_classification" disabled="@_busy">
+    <option>Public</option><option>Internal</option><option>Confidential</option><option>Restricted</option>
+</select>
+<p><label for="prompt">Prompt</label><br />
+    <textarea id="prompt" @bind="_prompt" rows="4" cols="55" maxlength="2000" disabled="@_busy"></textarea></p>
+<button type="button" @onclick="SendAsync" disabled="@(_busy || _roles.Length == 0)">Send</button>
+<button type="button" @onclick="RefreshAsync" disabled="@_busy">Refresh</button>
+<p role="status">@_status</p>
+
+<h2>History</h2>
+<ol>
+    @foreach (var turn in _history)
+    {
+        <li><strong>@turn.Role</strong> (@turn.Provider / @turn.Model): @turn.Text</li>
+    }
+</ol>
+
+@code {
+    private RoleRoutes[] _roles = [];
+    private HistoryTurn[] _history = [];
+    private string _role = string.Empty;
+    private string _classification = "Public";
+    private string _prompt = string.Empty;
+    private string? _status;
+    private bool _busy;
+
+    protected override Task OnInitializedAsync() => RefreshAsync();
+
+    private async Task RefreshAsync()
+    {
+        _busy = true;
+        try
+        {
+            _roles = await Api.RolesAsync();
+            if (!_roles.Any(item => item.Role == _role))
+            {
+                _role = _roles.FirstOrDefault()?.Role ?? string.Empty;
+            }
+            _history = await Api.HistoryAsync();
+            _status = null;
+        }
+        catch (HttpRequestException)
+        {
+            _status = "Cannot read the sample API. Check that the ASP.NET sample is running.";
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private async Task SendAsync()
+    {
+        if (string.IsNullOrWhiteSpace(_prompt))
+        {
+            _status = "Enter a prompt.";
+            return;
+        }
+
+        _busy = true;
+        try
+        {
+            var reply = await Api.SendAsync(new PromptRequest(_role, _prompt, _classification));
+            _prompt = string.Empty;
+            _status = $"{reply.Provider} / {reply.Model}: {reply.Text}"
+                + (reply.HistoryRecorded ? string.Empty : " (History was not recorded.)");
+            _history = await Api.HistoryAsync();
+        }
+        catch (HttpRequestException)
+        {
+            _status = "The API could not confirm a reply or refresh history. Refresh before sending again.";
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+}

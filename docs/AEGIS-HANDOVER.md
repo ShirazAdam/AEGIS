@@ -239,6 +239,8 @@ Limits:
 
 ## Build, migrations and validation
 
+AEGIS targets Windows. `Aegis.sln` includes the ASP.NET Core, Blazor and WPF samples and their offline smoke tests. See the [samples guide](../samples/README.md) for role routing, shared history and provider configuration. Only the sample API uses provider credentials; the clients use its loopback API. The sample does not enable the production goal worker.
+
 Install a compatible .NET 11 SDK and access the repository on the new computer. From the repository root:
 
 ```powershell

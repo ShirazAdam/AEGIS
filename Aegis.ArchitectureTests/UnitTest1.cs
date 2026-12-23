@@ -84,6 +84,8 @@ public sealed class ProjectStructureTests
         Assert.NotNull(directory);
 
         return Directory.GetFiles(directory!.FullName, "Aegis.*.csproj", SearchOption.AllDirectories)
+            .Where(project => !Path.GetRelativePath(directory.FullName, project)
+                .StartsWith($"samples{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
             .Where(project => !Path.GetFileName(project).EndsWith("Tests.csproj", StringComparison.OrdinalIgnoreCase))
             .ToArray();
     }
