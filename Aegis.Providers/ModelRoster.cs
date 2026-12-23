@@ -19,7 +19,10 @@ public enum ModelProviderKind
     Foundry,
 
     /// <summary>A text model on Amazon Bedrock Runtime's Converse API.</summary>
-    Bedrock
+    Bedrock,
+
+    /// <summary>An authenticated OpenAI-compatible HTTPS endpoint.</summary>
+    OpenAiCompatible
 }
 
 public sealed class ModelRosterOptions
@@ -265,9 +268,9 @@ public sealed class ModelRoster
 
                 authMode = ParseEnum<ModelProviderAuthMode>(provider.AuthMode, $"provider '{providerId}' AuthMode");
                 endpoint = Endpoint(provider.Endpoint, providerId, kind);
-                if (kind == ModelProviderKind.Foundry && authMode == ModelProviderAuthMode.None)
+                if (kind != ModelProviderKind.Local && authMode == ModelProviderAuthMode.None)
                 {
-                    throw Invalid($"Foundry provider '{providerId}' requires Bearer or ApiKeyHeader authentication.");
+                    throw Invalid($"{kind} provider '{providerId}' requires Bearer or ApiKeyHeader authentication.");
                 }
 
                 if (authMode == ModelProviderAuthMode.None)
@@ -521,9 +524,9 @@ public sealed class ModelRoster
             throw Invalid($"Local provider '{providerId}' must use a loopback endpoint.");
         }
 
-        if (kind == ModelProviderKind.Foundry && endpoint.Scheme != "https")
+        if (kind != ModelProviderKind.Local && endpoint.Scheme != "https")
         {
-            throw Invalid($"Foundry provider '{providerId}' must use HTTPS.");
+            throw Invalid($"{kind} provider '{providerId}' must use HTTPS.");
         }
 
         return endpoint;

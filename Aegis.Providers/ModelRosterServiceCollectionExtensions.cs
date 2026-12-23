@@ -93,7 +93,7 @@ public static class ModelRosterServiceCollectionExtensions
         HttpClient httpClient) =>
         provider.Kind switch
         {
-            ModelProviderKind.Local or ModelProviderKind.Foundry => new OpenAiCompatibleProvider(
+            ModelProviderKind.Local or ModelProviderKind.Foundry or ModelProviderKind.OpenAiCompatible => new OpenAiCompatibleProvider(
                 httpClient,
                 Options.Create(new OpenAiCompatibleProviderOptions
                 {
