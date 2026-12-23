@@ -56,7 +56,19 @@ public sealed class ModelRosterProviderOptions
     public int? TimeoutSeconds { get; set; }
     public string? TokenScope { get; set; }
     public string? ManagedIdentityClientId { get; set; }
+    public string? RecoveryLookup { get; set; }
+    public string? RecoveryNamespace { get; set; }
     public List<ModelRosterModelOptions> Models { get; set; } = [];
+}
+
+/// <summary>An opt-in, read-only provider lookup used only to recover an uncertain operation.</summary>
+public enum ProviderRecoveryLookup
+{
+    /// <summary>No lookup: uncertain operations are parked for operator resolution.</summary>
+    None,
+
+    /// <summary>OpenAI v1 stored Chat Completions found by Aegis operation metadata.</summary>
+    StoredCompletions
 }
 
 public sealed class ModelRosterModelOptions
@@ -97,7 +109,9 @@ public sealed record ModelRosterProvider(
     string? Region = null,
     int? MaxOutputTokens = null,
     string? TokenScope = null,
-    string? ManagedIdentityClientId = null);
+    string? ManagedIdentityClientId = null,
+    ProviderRecoveryLookup RecoveryLookup = ProviderRecoveryLookup.None,
+    string? RecoveryNamespace = null);
 
 public sealed record ModelRosterModel(
     string ProviderId,
@@ -376,6 +390,32 @@ public sealed class ModelRoster
                 }
             }
 
+            var recoveryLookup = provider.RecoveryLookup is null
+                ? ProviderRecoveryLookup.None
+                : ParseEnum<ProviderRecoveryLookup>(provider.RecoveryLookup, $"provider '{providerId}' RecoveryLookup");
+            string? recoveryNamespace = null;
+            if (recoveryLookup == ProviderRecoveryLookup.None)
+            {
+                if (provider.RecoveryNamespace is not null)
+                {
+                    throw Invalid($"Provider '{providerId}' sets RecoveryNamespace without a RecoveryLookup.");
+                }
+            }
+            else
+            {
+                if (kind is not (ModelProviderKind.OpenAiCompatible or ModelProviderKind.Foundry) ||
+                    endpoint is null || provider.ApiVersion is not null ||
+                    !OpenAiCompatibleProvider.SupportsStoredCompletionLookup(endpoint))
+                {
+                    throw Invalid($"Provider '{providerId}' can use StoredCompletions recovery only as an OpenAiCompatible or " +
+                                  "Foundry provider with an OpenAI v1 '/v1/chat/completions' endpoint and no ApiVersion.");
+                }
+
+                recoveryNamespace = Identifier(provider.RecoveryNamespace,
+                    $"provider '{providerId}' RecoveryNamespace (a non-secret label for the account, project or deployment)",
+                    128, allowSlash: false);
+            }
+
             var timeout = provider.TimeoutSeconds ?? 90;
             if (timeout is < 1 or > 600)
             {
@@ -412,7 +452,9 @@ public sealed class ModelRoster
                 provider.Region,
                 provider.MaxOutputTokens,
                 tokenScope,
-                provider.ManagedIdentityClientId));
+                provider.ManagedIdentityClientId,
+                recoveryLookup,
+                recoveryNamespace));
         }
 
         if (models.Count > MaximumModels)

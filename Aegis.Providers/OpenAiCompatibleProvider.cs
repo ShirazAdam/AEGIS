@@ -44,6 +44,13 @@ public sealed class OpenAiCompatibleProviderOptions
 
     /// <summary>Entra ID token scope; null selects the documented scope for the endpoint path.</summary>
     public string? TokenScope { get; set; }
+
+    /// <summary>
+    /// Sends <c>store: true</c> and Aegis operation metadata so that a stored completion can later be found by a
+    /// read-only, metadata-filtered list request. The provider retains the prompt and output; opt in deliberately.
+    /// Requires an OpenAI v1 <c>.../v1/chat/completions</c> endpoint without <see cref="ApiVersion"/>.
+    /// </summary>
+    public bool StoreCompletionsForRecovery { get; set; }
 }
 
 public sealed class OpenAiCompatibleProvider : IExecutionProvider
@@ -66,6 +73,7 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
     private readonly TokenCredential? _tokenCredential;
     private readonly TokenRequestContext _tokenRequest;
     private readonly SemaphoreSlim _tokenGate = new(1, 1);
+    private readonly bool _storeCompletionsForRecovery;
     private AccessToken? _cachedToken;
 
     [ActivatorUtilitiesConstructor]
@@ -147,8 +155,32 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
         _endpoint = endpoint;
         _apiKey = value.ApiKey;
         _authMode = value.AuthMode;
+        if (value.StoreCompletionsForRecovery &&
+            (value.ApiVersion is not null || !SupportsStoredCompletionLookup(endpoint)))
+        {
+            throw new InvalidOperationException(
+                "Stored-completion recovery requires an OpenAI v1 '/v1/chat/completions' endpoint without ApiVersion.");
+        }
+
+        _storeCompletionsForRecovery = value.StoreCompletionsForRecovery;
         _httpClient.Timeout = TimeSpan.FromSeconds(value.TimeoutSeconds);
     }
+
+    /// <summary>Metadata key carrying the SHA-256 digest of tenant, execution and operation.</summary>
+    public const string OperationMetadataKey = "aegis_operation";
+
+    /// <summary>Metadata key carrying the requested model ID.</summary>
+    public const string ModelMetadataKey = "aegis_model";
+
+    /// <summary>True when <paramref name="endpoint"/> is an OpenAI v1 Chat Completions URL, whose list route shares the path.</summary>
+    public static bool SupportsStoredCompletionLookup(Uri endpoint) =>
+        string.IsNullOrEmpty(endpoint.Query) &&
+        endpoint.AbsolutePath.TrimEnd('/').EndsWith("/v1/chat/completions", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>The non-secret digest that scopes provider-side idempotency keys and recovery metadata.</summary>
+    public static string OperationTag(ProviderOperationKey key) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            $"{key.TenantId:N}:{key.ExecutionId:N}:{key.OperationId:N}")));
 
     public string ProviderId { get; }
     public ProviderCapabilities Capabilities { get; }
@@ -214,31 +246,27 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
         }
 
         using var message = new HttpRequestMessage(HttpMethod.Post, _endpoint);
-        switch (_authMode)
-        {
-            case ModelProviderAuthMode.Bearer:
-                message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
-                break;
-            case ModelProviderAuthMode.ApiKeyHeader:
-                message.Headers.TryAddWithoutValidation("api-key", _apiKey);
-                break;
-            case ModelProviderAuthMode.EntraId:
-                message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
-                break;
-        }
+        ApplyAuthentication(message, accessToken);
 
         // Operation IDs are caller-selected and can recur across tenants sharing one endpoint.
-        var operationKey = $"{request.TenantId:N}:{request.ExecutionId:N}:{request.OperationId:N}";
-        message.Headers.TryAddWithoutValidation("Idempotency-Key",
-            Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(operationKey))));
-        message.Content = new StringContent(
-            JsonSerializer.Serialize(new
+        var operationTag = OperationTag(new ProviderOperationKey(request.TenantId, request.ExecutionId, request.OperationId));
+        message.Headers.TryAddWithoutValidation("Idempotency-Key", operationTag);
+        var payload = new Dictionary<string, object>
+        {
+            ["model"] = request.ModelId,
+            ["messages"] = messages
+        };
+        if (_storeCompletionsForRecovery)
+        {
+            payload["store"] = true;
+            payload["metadata"] = new Dictionary<string, string>
             {
-                model = request.ModelId,
-                messages
-            }),
-            Encoding.UTF8,
-            "application/json");
+                [OperationMetadataKey] = operationTag,
+                [ModelMetadataKey] = request.ModelId
+            };
+        }
+
+        message.Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json");
 
         HttpResponseMessage sent;
         try
@@ -317,6 +345,122 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
             usage: usage,
             providerRequestId: GetRequestId(response));
     }
+
+    private void ApplyAuthentication(HttpRequestMessage message, string? accessToken)
+    {
+        switch (_authMode)
+        {
+            case ModelProviderAuthMode.Bearer:
+                message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", _apiKey);
+                break;
+            case ModelProviderAuthMode.ApiKeyHeader:
+                message.Headers.TryAddWithoutValidation("api-key", _apiKey);
+                break;
+            case ModelProviderAuthMode.EntraId:
+                message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Read-only lookup of a completion stored with this operation's metadata. It sends a GET list request filtered by
+    /// the operation and model metadata, never a prompt. Returns null when nothing is found, which does not prove that
+    /// the original request was not executed or is not still in flight. Ambiguous, refused or malformed results throw.
+    /// </summary>
+    internal async ValueTask<ProviderOperationResult?> RetrieveStoredCompletionAsync(
+        ProviderOperationKey key, string modelId, CancellationToken cancellationToken)
+    {
+        if (!_storeCompletionsForRecovery)
+        {
+            throw new InvalidOperationException("Stored-completion recovery is not enabled for this provider.");
+        }
+
+        if (!Capabilities.ModelIds.Contains(modelId))
+        {
+            throw new ArgumentException("The model is not advertised by this provider.", nameof(modelId));
+        }
+
+        var tag = OperationTag(key);
+        var accessToken = _authMode == ModelProviderAuthMode.EntraId
+            ? await GetAccessTokenAsync(cancellationToken) ??
+              throw new InvalidOperationException("No access token was available for the recovery lookup.")
+            : null;
+        var query = string.Join('&',
+            $"{Uri.EscapeDataString($"metadata[{OperationMetadataKey}]")}={tag}",
+            $"{Uri.EscapeDataString($"metadata[{ModelMetadataKey}]")}={Uri.EscapeDataString(modelId)}",
+            "limit=2");
+        using var message = new HttpRequestMessage(HttpMethod.Get, new UriBuilder(_endpoint) { Query = query }.Uri);
+        ApplyAuthentication(message, accessToken);
+        using var response = await _httpClient.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        if (!response.IsSuccessStatusCode)
+        {
+            if (_authMode == ModelProviderAuthMode.EntraId &&
+                response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            {
+                await InvalidateTokenAsync(accessToken!);
+            }
+
+            throw new InvalidOperationException("The stored-completion lookup was not successful.");
+        }
+
+        using var document = JsonDocument.Parse(await ReadBoundedBodyAsync(response, cancellationToken));
+        var root = document.RootElement;
+        if (root.ValueKind != JsonValueKind.Object ||
+            !root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
+        {
+            throw new InvalidDataException("The stored-completion list response is malformed.");
+        }
+
+        // Re-check the metadata locally: a server that ignores the filter must not supply another operation's answer.
+        var matches = data.EnumerateArray().Where(item =>
+                item.ValueKind == JsonValueKind.Object &&
+                item.TryGetProperty("metadata", out var metadata) && metadata.ValueKind == JsonValueKind.Object &&
+                HasString(metadata, OperationMetadataKey, tag) && HasString(metadata, ModelMetadataKey, modelId))
+            .ToArray();
+        var hasMore = root.TryGetProperty("has_more", out var more) && more.ValueKind == JsonValueKind.True;
+        if (matches.Length > 1 || hasMore)
+        {
+            throw new InvalidOperationException("The stored-completion lookup was ambiguous.");
+        }
+
+        if (matches.Length == 0)
+        {
+            return null;
+        }
+
+        var match = matches[0];
+        if (!match.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array ||
+            choices.GetArrayLength() != 1 ||
+            !choices[0].TryGetProperty("message", out var stored) ||
+            !stored.TryGetProperty("content", out var contentValue) || contentValue.ValueKind != JsonValueKind.String)
+        {
+            throw new InvalidDataException("The stored completion has no single text answer.");
+        }
+
+        ProviderUsage? usage = null;
+        if (match.TryGetProperty("usage", out var usageValue) && usageValue.ValueKind == JsonValueKind.Object)
+        {
+            usage = new ProviderUsage(
+                ReadNonNegativeInt64(usageValue, "prompt_tokens"),
+                ReadNonNegativeInt64(usageValue, "completion_tokens"));
+        }
+
+        var storedId = match.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString() : null;
+        return new ProviderOperationResult(key, modelId, new ProviderExecutionResponse(
+            key.OperationId,
+            ProviderId,
+            ProviderExecutionOutcome.Completed,
+            ProviderCost.Unknown,
+            output: contentValue.GetString(),
+            usage: usage,
+            providerRequestId: storedId is { Length: > 0 and <= 256 } && !storedId.Any(char.IsControl)
+                ? Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(storedId)))
+                : null));
+    }
+
+    private static bool HasString(JsonElement element, string name, string expected) =>
+        element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String &&
+        StringComparer.Ordinal.Equals(value.GetString(), expected);
 
     /// <summary>
     /// Returns a cached or newly acquired token, or null when acquisition fails. Credential errors are not logged or

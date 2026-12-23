@@ -119,20 +119,8 @@ public static class ModelRosterServiceCollectionExtensions
         Azure.Core.TokenCredential? tokenCredential) =>
         provider.Kind switch
         {
-            ModelProviderKind.Local or ModelProviderKind.Foundry or ModelProviderKind.OpenAiCompatible => new OpenAiCompatibleProvider(
-                httpClient,
-                Options.Create(new OpenAiCompatibleProviderOptions
-                {
-                    ProviderId = provider.Id,
-                    Endpoint = provider.Endpoint!.AbsoluteUri,
-                    ApiKey = credential ?? string.Empty,
-                    AuthMode = provider.AuthMode!.Value,
-                    ApiVersion = provider.ApiVersion,
-                    ModelIds = provider.ModelIds.ToArray(),
-                    TimeoutSeconds = provider.TimeoutSeconds,
-                    TokenScope = provider.TokenScope
-                }),
-                tokenCredential),
+            ModelProviderKind.Local or ModelProviderKind.Foundry or ModelProviderKind.OpenAiCompatible =>
+                OpenAiCompatible(provider, credential, httpClient, tokenCredential),
             ModelProviderKind.Anthropic => new AnthropicProvider(
                 httpClient,
                 Options.Create(new AnthropicProviderOptions
@@ -147,4 +135,32 @@ public static class ModelRosterServiceCollectionExtensions
                 })),
             _ => throw new ModelRosterValidationException($"Provider kind '{provider.Kind}' has no adapter.")
         };
+
+    private static IExecutionProvider OpenAiCompatible(
+        ModelRosterProvider provider,
+        string? credential,
+        HttpClient httpClient,
+        Azure.Core.TokenCredential? tokenCredential)
+    {
+        var lookup = provider.RecoveryLookup == ProviderRecoveryLookup.StoredCompletions;
+        var adapter = new OpenAiCompatibleProvider(
+            httpClient,
+            Options.Create(new OpenAiCompatibleProviderOptions
+            {
+                ProviderId = provider.Id,
+                Endpoint = provider.Endpoint!.AbsoluteUri,
+                ApiKey = credential ?? string.Empty,
+                AuthMode = provider.AuthMode!.Value,
+                ApiVersion = provider.ApiVersion,
+                ModelIds = provider.ModelIds.ToArray(),
+                TimeoutSeconds = provider.TimeoutSeconds,
+                TokenScope = provider.TokenScope,
+                StoreCompletionsForRecovery = lookup
+            }),
+            tokenCredential);
+        return lookup
+            ? new StoredCompletionRecoveryProvider(adapter,
+                StoredCompletionRecoveryProvider.ComposeNamespace(provider, provider.RecoveryNamespace!))
+            : adapter;
+    }
 }
