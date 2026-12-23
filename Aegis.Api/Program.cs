@@ -21,6 +21,8 @@ using Orleans.Hosting;
 using Orleans.Storage;
 
 var builder = WebApplication.CreateBuilder(args);
+DeploymentHosting.AddOptionalKeyVault(builder.Configuration);
+var siloEndpoints = DeploymentHosting.ResolveSiloEndpoints(builder.Configuration, Environment.GetEnvironmentVariable);
 builder.Services.AddAegisAgentFramework();
 builder.Services.AddAegisProviderFramework();
 builder.Services.AddAegisMcp();
@@ -226,6 +228,7 @@ if (!string.IsNullOrWhiteSpace(connectionString))
             options.Invariant = "Microsoft.Data.SqlClient";
             options.ConnectionString = connectionString;
         });
+        DeploymentHosting.ConfigureSiloEndpoints(siloBuilder, siloEndpoints);
         siloBuilder.AddAdoNetGrainStorage("AegisRuntime", options =>
         {
             options.Invariant = "Microsoft.Data.SqlClient";

@@ -1,0 +1,32 @@
+# escape=`
+# AEGIS API/silo host on Windows Server 2025 (ltsc2025) containers. .NET 11 Windows images are published only for
+# ltsc2025, so this image runs on Windows Server 2025 hosts, Azure Windows VMs on 2025 and AKS Windows2025 node pools.
+# App Service (ltsc2022/ltsc2019 parents) and ACI (ltsc2019) need Dockerfile.windows-selfcontained instead.
+# Build from the repository root: docker build -f deploy/docker/Dockerfile.windows -t <registry>/aegis-api:<tag> .
+ARG SDK_IMAGE=mcr.microsoft.com/dotnet/sdk:11.0-windowsservercore-ltsc2025
+ARG RUNTIME_IMAGE=mcr.microsoft.com/dotnet/aspnet:11.0-windowsservercore-ltsc2025
+
+FROM ${SDK_IMAGE} AS build
+WORKDIR C:\src
+COPY . .
+RUN dotnet publish Aegis.Api\Aegis.Api.csproj -c Release -o C:\app --nologo
+
+FROM ${RUNTIME_IMAGE} AS final
+WORKDIR C:\app
+COPY --from=build C:\app .
+
+# Non-secret defaults only. Connection strings, signing keys and provider credentials come from Key Vault
+# (Aegis__KeyVault__Uri with a managed identity) or the platform's secret store at run time.
+ENV ASPNETCORE_HTTP_PORTS=8080 `
+    DOTNET_RUNNING_IN_CONTAINER=true `
+    Aegis__GoalWorker__Enabled=false
+
+# 8080 HTTP API and health; 11111 Orleans silo-to-silo; 30000 Orleans client gateway.
+EXPOSE 8080 11111 30000
+
+USER ContainerUser
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --retries=3 `
+    CMD ["curl.exe", "--fail", "--silent", "http://localhost:8080/health/live"]
+
+ENTRYPOINT ["dotnet", "Aegis.Api.dll"]

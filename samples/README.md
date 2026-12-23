@@ -75,6 +75,8 @@ Recovery lookup (API 1.0.22): only `OpenAiCompatible` or `Foundry` entries on an
 
 To check a provider against its live endpoint before using a profile, run the opt-in [live validation harness](../tools/Aegis.LiveValidation/README.md) with credentials in environment variables or user secrets; it sends one small request per configured provider and reports only outcome, latency and model ID.
 
+The sample profiles are for local runs. For deployment templates (Windows Server, Azure VM, AKS Windows, App Service, ACI), which keep secrets in Key Vault and the goal worker disabled, see [`deploy/`](../deploy/README.md).
+
 ### Remote MCP sample
 
 [`mcp/microsoft-learn.appsettings.json`](mcp/microsoft-learn.appsettings.json) is an opt-in `Aegis:Mcp` section for the main API (not the samples host) that registers the public Microsoft Learn MCP server and grants its three read-only tools to `learn-research-agent` only. It is not loaded automatically, contains no credentials and refuses calls until its pinned schemas are refreshed from a live `tools/list`. See the [README](../README.md#recommended-server-microsoft-learn-api-1023).

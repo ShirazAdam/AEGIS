@@ -1,0 +1,150 @@
+# AEGIS API/silo host on an AKS Windows node pool (Windows2025, image from deploy/docker/Dockerfile.windows).
+# Placeholders are <angle-bracketed>. Nothing here is a secret: SQL uses Microsoft Entra workload identity and every
+# secret is read from Key Vault by the application (Aegis__KeyVault__Uri) through the same workload identity.
+# Validate against a cluster context: kubectl apply --dry-run=server -f deploy/aks/ (client dry-run also needs API discovery).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: aegis
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: aegis-api
+  namespace: aegis
+  annotations:
+    # User-assigned managed identity federated with system:serviceaccount:aegis:aegis-api.
+    azure.workload.identity/client-id: "<managed-identity-client-id>"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: aegis-api-settings
+  namespace: aegis
+data:
+  # Non-secret settings only. Authentication=Active Directory Workload Identity needs no password; the identity must
+  # be a contained database user with the minimum roles the API needs.
+  ConnectionStrings__ExecutionGraph: "Server=tcp:<sql-server>.database.windows.net,1433;Database=<database>;Authentication=Active Directory Workload Identity;User Id=<managed-identity-client-id>;Encrypt=True;TrustServerCertificate=False"
+  Aegis__KeyVault__Uri: "https://<key-vault-name>.vault.azure.net/"
+  Aegis__KeyVault__ManagedIdentityClientId: "<managed-identity-client-id>"
+  Aegis__Authentication__Authority: "https://login.microsoftonline.com/<tenant-id>/v2.0"
+  Aegis__Authentication__Audience: "<api-application-id-uri>"
+  Orleans__ClusterId: "<cluster-id>"
+  Orleans__ServiceId: "<service-id>"
+  Orleans__Endpoints__SiloPort: "11111"
+  Orleans__Endpoints__GatewayPort: "30000"
+  Aegis__GoalWorker__Enabled: "false"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: aegis-api
+  namespace: aegis
+  labels:
+    app.kubernetes.io/name: aegis-api
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aegis-api
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aegis-api
+        azure.workload.identity/use: "true"
+    spec:
+      serviceAccountName: aegis-api
+      nodeSelector:
+        kubernetes.io/os: windows
+      # Allow Orleans to finish graceful shutdown (membership update, grain deactivation) before the pod is killed.
+      terminationGracePeriodSeconds: 60
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: aegis-api
+      containers:
+        - name: aegis-api
+          image: "<registry>.azurecr.io/aegis-api:<tag>"
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: silo
+              containerPort: 11111
+            - name: gateway
+              containerPort: 30000
+          envFrom:
+            - configMapRef:
+                name: aegis-api-settings
+          env:
+            # Each silo advertises its own pod IP so silos reach one another directly.
+            - name: Orleans__Endpoints__AdvertisedIPAddress
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: Aegis__GoalWorker__Enabled
+              value: "false"
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 10
+            failureThreshold: 30
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 20
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            # sql, schema and orleans readiness checks.
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: "1"
+              memory: 2Gi
+            limits:
+              cpu: "2"
+              memory: 4Gi
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: aegis-api
+  namespace: aegis
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: aegis-api
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: aegis-api
+  namespace: aegis
+  annotations:
+    # Internal only; publish through an ingress or Application Gateway for Containers with TLS.
+    service.beta.kubernetes.io/azure-load-balancer-internal: "true"
+spec:
+  type: LoadBalancer
+  selector:
+    app.kubernetes.io/name: aegis-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

@@ -1,0 +1,32 @@
+# One-off schema migration. Run and wait for completion before rolling out a new aegis-api version:
+#   kubectl apply -f deploy/aks/aegis-migrate-job.yaml
+#   kubectl wait --for=condition=complete job/aegis-migrate-execution-graph -n aegis --timeout=15m
+# The identity needs schema-change rights; consider a separate, more privileged identity for this job only.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: aegis-migrate-execution-graph
+  namespace: aegis
+spec:
+  backoffLimit: 0
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: aegis-migrate
+        azure.workload.identity/use: "true"
+    spec:
+      serviceAccountName: aegis-api
+      restartPolicy: Never
+      nodeSelector:
+        kubernetes.io/os: windows
+      containers:
+        - name: migrate
+          image: "<registry>.azurecr.io/aegis-api:<tag>"
+          args: ["--migrate-execution-graph"]
+          envFrom:
+            - configMapRef:
+                name: aegis-api-settings
+          env:
+            - name: Aegis__GoalWorker__Enabled
+              value: "false"
