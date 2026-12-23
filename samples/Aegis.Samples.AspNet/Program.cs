@@ -5,6 +5,7 @@ using Aegis.DataContext;
 using Aegis.ExecutionGraph;
 using Aegis.Governance;
 using Aegis.Providers;
+using Aegis.Providers.WindowsMl;
 using Aegis.Samples.AspNet;
 using Aegis.Samples.Contracts;
 
@@ -22,7 +23,17 @@ if (offline)
     builder.Configuration.AddInMemoryCollection(SampleHost.OfflineRoster);
 }
 
-var roster = builder.Services.AddAegisModelRoster(builder.Configuration);
+var roster = builder.Services.AddAegisModelRoster(builder.Configuration, provider =>
+{
+    var directory = builder.Configuration[$"Sample:WindowsMl:{provider.Id}:ModelDirectory"];
+    if (string.IsNullOrWhiteSpace(directory))
+    {
+        throw new ModelRosterValidationException($"Set Sample:WindowsMl:{provider.Id}:ModelDirectory before enabling Windows ML.");
+    }
+
+    var generator = new OnnxWindowsMlTextGenerator(directory);
+    return _ => new WindowsMlProvider(provider, generator);
+});
 if (offline)
 {
     builder.Services.AddHttpClient(ModelRosterServiceCollectionExtensions.HttpClientName("echo"))

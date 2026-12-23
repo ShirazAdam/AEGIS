@@ -7,6 +7,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\Aegis.Providers\Aegis.Providers.csproj" />
+    <ProjectReference Include="..\..\Aegis.Providers.WindowsMl\Aegis.Providers.WindowsMl.csproj" />
     <ProjectReference Include="..\Aegis.Samples.Contracts\Aegis.Samples.Contracts.csproj" />
   </ItemGroup>
 </Project>

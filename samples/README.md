@@ -53,6 +53,19 @@ Alternatively use `dotnet user-secrets set 'SampleSecrets:OpenAI' '<key>' --proj
 | `Gemini` | Gemini's OpenAI-compatible Chat Completions endpoint, Bearer key via `SampleSecrets:Gemini`. The native Gemini API is not used. |
 | `Local` | OpenAI-compatible loopback HTTP. Ollama commonly uses `http://127.0.0.1:11434/v1/chat/completions`; for LM Studio, use the actual loopback address and port reported by its server. Supply the loaded model ID. |
 | `FoundryLocal` | OpenAI-compatible loopback HTTP. Load a model, then run `foundry server status` (`foundry service status` on earlier CLI versions) or use the Foundry Local SDK to obtain the dynamic endpoint. Replace `http://localhost:1` with the reported address, ensuring `/v1/chat/completions` appears exactly once, and use the loaded model's exposed ID. No credential is needed. |
+| `WindowsMl` | Native, in-process Windows ML inference via ONNX Runtime GenAI, with no HTTP endpoint or credential. Both clients still call the API. See the local model setup below. |
 | `MultiProvider` | The planner tries local first, then Foundry and Bedrock; the writer prefers Foundry. Local allows `Confidential`, while cloud routes admit only `Public` in this example. Set both Foundry credentials and the AWS SDK identity before starting the API. |
 
 In the multi-provider profile, a high-classification turn prevents lower-ceiling routes from receiving later turns in that conversation. A known undelivered HTTP attempt can allow fallback; an uncertain result never triggers another provider call. No profile implies vendor-native tools, streaming or fine-tuning support.
+
+### Windows ML on-device setup
+
+On Windows build 18362 or later with an x64 or Arm64 process, provide a trusted, already-downloaded ONNX Runtime GenAI chat model built for CPU execution. The directory on a fixed local drive must contain `genai_config.json`, its model and tokenizer assets, and the model's compatible Jinja chat template saved as `chat_template.jinja`. The template must accept `system`, `user` and `assistant` text messages and an assistant generation prompt. Keep model assets and any linked files local; do not use untrusted models or templates. Use a model with a context of at least 3,072 tokens to support the full configured limits. `local-onnx-chat` is a roster alias, not a model download ID.
+
+```powershell
+$env:Sample__WindowsMl__winml__ModelDirectory = 'C:\Models\REPLACE_WITH_LOCAL_MODEL_DIRECTORY'
+try { dotnet run --project samples\Aegis.Samples.AspNet -- --environment WindowsMl }
+finally { Remove-Item Env:Sample__WindowsMl__winml__ModelDirectory }
+```
+
+The adapter uses the [Windows ML build of ONNX Runtime GenAI](https://learn.microsoft.com/windows/ai/new-windows-ml/run-genai-onnx-models) (`Microsoft.ML.OnnxRuntimeGenAI.WinML`), a preview API. It uses CPU only; it does not install execution providers, download models or delegate to another service. The first request loads the packaged runtime and the model; subsequent requests reuse them. One generation may run at a time per provider; the adapter rejects over-budget inputs rather than silently truncating them, limits the encoded prompt to 2,048 tokens and caps generation at the configured `MaxOutputTokens`. Cancellation and the deadline are checked between native calls, not inside them. Native runtime errors are reported as uncertain without retrying another provider. `Confidential` is a sample routing ceiling, not a guarantee of application or operating-system data protection. Automated tests use a fake generator and check native configuration parsing; they do not load a model or verify hardware performance.

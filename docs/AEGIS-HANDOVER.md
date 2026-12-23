@@ -241,6 +241,8 @@ Limits:
 
 AEGIS targets Windows. `Aegis.sln` includes the ASP.NET Core, Blazor and WPF samples and their offline smoke tests. See the [samples guide](../samples/README.md) for role routing, shared history and provider configuration. Only the sample API uses provider credentials; the clients use its loopback API. The sample does not enable the production goal worker.
 
+API 1.0.19 adds the opt-in `WindowsMl` roster kind. Hosts must explicitly register an adapter factory; the production API does not do so. The sample host runs the Windows ML build of ONNX Runtime GenAI in-process over trusted local CPU model assets, with no endpoint or credentials. Default sample execution still uses the offline echo provider. Foundry Local remains a separate loopback HTTP profile with a dynamically assigned port. See the [Windows ML setup](../samples/README.md#windows-ml-on-device-setup) for model and template requirements, generation limits and preview status.
+
 Install a compatible .NET 11 SDK and access the repository on the new computer. From the repository root:
 
 ```powershell
