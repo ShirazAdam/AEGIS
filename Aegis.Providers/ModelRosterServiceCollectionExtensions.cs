@@ -70,10 +70,19 @@ public static class ModelRosterServiceCollectionExtensions
             var credential = ResolveCredential(provider, configuration);
             services.AddHttpClient(HttpClientName(provider.Id))
                 .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+            if (provider.AuthMode == ModelProviderAuthMode.EntraId)
+            {
+                services.TryAddSingleton<IAzureTokenCredentialFactory, AzureIdentityTokenCredentialFactory>();
+            }
+
             services.AddSingleton<IExecutionProvider>(serviceProvider => CreateAdapter(
                 provider,
                 credential,
-                serviceProvider.GetRequiredService<IHttpClientFactory>().CreateClient(HttpClientName(provider.Id))));
+                serviceProvider.GetRequiredService<IHttpClientFactory>().CreateClient(HttpClientName(provider.Id)),
+                provider.AuthMode == ModelProviderAuthMode.EntraId
+                    ? serviceProvider.GetRequiredService<IAzureTokenCredentialFactory>()
+                        .Create(provider.Id, provider.ManagedIdentityClientId)
+                    : null));
         }
 
         services.AddSingleton(roster);
@@ -87,7 +96,7 @@ public static class ModelRosterServiceCollectionExtensions
 
     private static string? ResolveCredential(ModelRosterProvider provider, IConfiguration configuration)
     {
-        if (provider.AuthMode == ModelProviderAuthMode.None)
+        if (provider.AuthMode is ModelProviderAuthMode.None or ModelProviderAuthMode.EntraId)
         {
             return null;
         }
@@ -106,7 +115,8 @@ public static class ModelRosterServiceCollectionExtensions
     private static IExecutionProvider CreateAdapter(
         ModelRosterProvider provider,
         string? credential,
-        HttpClient httpClient) =>
+        HttpClient httpClient,
+        Azure.Core.TokenCredential? tokenCredential) =>
         provider.Kind switch
         {
             ModelProviderKind.Local or ModelProviderKind.Foundry or ModelProviderKind.OpenAiCompatible => new OpenAiCompatibleProvider(
@@ -119,8 +129,10 @@ public static class ModelRosterServiceCollectionExtensions
                     AuthMode = provider.AuthMode!.Value,
                     ApiVersion = provider.ApiVersion,
                     ModelIds = provider.ModelIds.ToArray(),
-                    TimeoutSeconds = provider.TimeoutSeconds
-                })),
+                    TimeoutSeconds = provider.TimeoutSeconds,
+                    TokenScope = provider.TokenScope
+                }),
+                tokenCredential),
             _ => throw new ModelRosterValidationException($"Provider kind '{provider.Kind}' has no adapter.")
         };
 }

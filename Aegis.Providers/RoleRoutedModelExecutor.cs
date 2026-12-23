@@ -26,7 +26,8 @@ public static class ProviderFailureClassifier
     public static IReadOnlySet<string> NotDeliveredErrorCodes { get; } = new[]
     {
         OpenAiCompatibleProvider.ProviderUnreachableErrorCode,
-        OpenAiCompatibleProvider.ProviderAuthenticationRejectedErrorCode
+        OpenAiCompatibleProvider.ProviderAuthenticationRejectedErrorCode,
+        OpenAiCompatibleProvider.ProviderCredentialUnavailableErrorCode
     }.ToFrozenSet(StringComparer.Ordinal);
 
     public static ProviderFailureClass Classify(Exception exception)

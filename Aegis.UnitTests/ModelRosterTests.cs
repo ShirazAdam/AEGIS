@@ -44,7 +44,9 @@ public sealed class ModelRosterTests
         "priority-without-role", "unknown-priority-route", "local-remote-endpoint", "foundry-http",
         "foundry-unauthenticated", "compatible-http", "compatible-unauthenticated",
         "missing-credential-reference", "secret-like-credential-reference",
-        "endpoint-query", "partial-cost", "no-roles"
+        "endpoint-query", "partial-cost", "no-roles",
+        "entra-credential-reference", "entra-non-foundry", "entra-non-azure-host", "entra-unknown-path",
+        "entra-unsupported-scope", "entra-invalid-client-id", "token-scope-without-entra"
     ];
 
     [Theory]
@@ -77,10 +79,81 @@ public sealed class ModelRosterTests
             case "endpoint-query": foundry.Endpoint += "?api-key=abc"; break;
             case "partial-cost": foundry.Models[0].Cost = new ModelRosterCostOptions { Amount = 1 }; break;
             case "no-roles": foundry.Models[1].Roles.Clear(); options.Roles[0].Priority.Remove(FoundryMini); break;
+            case "entra-credential-reference": UseEntra(foundry); foundry.CredentialReference = "Aegis:Secrets:Foundry"; break;
+            case "entra-non-foundry": UseEntra(foundry); foundry.Kind = "OpenAiCompatible"; break;
+            case "entra-non-azure-host": UseEntra(foundry); foundry.Endpoint = "https://models.example.test/openai/v1/chat/completions"; break;
+            case "entra-unknown-path": UseEntra(foundry); foundry.Endpoint = "https://contoso.openai.azure.com/custom/chat"; break;
+            case "entra-unsupported-scope": UseEntra(foundry); foundry.TokenScope = "https://management.azure.com/.default"; break;
+            case "entra-invalid-client-id": UseEntra(foundry); foundry.ManagedIdentityClientId = "not-a-guid"; break;
+            case "token-scope-without-entra": foundry.TokenScope = AzureAiTokenScopes.Foundry; break;
             default: throw new ArgumentOutOfRangeException(nameof(variant));
         }
 
         Assert.Throws<ModelRosterValidationException>(() => ModelRoster.Create(options));
+    }
+
+    private static void UseEntra(ModelRosterProviderOptions provider)
+    {
+        provider.AuthMode = "EntraId";
+        provider.CredentialReference = null;
+        provider.Endpoint = "https://contoso.services.ai.azure.com/openai/v1/chat/completions";
+    }
+
+    [Fact]
+    public async Task EntraIdFoundryProviderUsesTheInjectedTokenCredentialWithoutACredentialReference()
+    {
+        const string clientId = "00000000-0000-0000-0000-0000000000a1";
+        var values = RosterConfiguration();
+        values.Remove("Aegis:ModelRoster:Providers:1:CredentialReference");
+        values.Remove("Aegis:Secrets:Foundry");
+        values["Aegis:ModelRoster:Providers:1:AuthMode"] = "EntraId";
+        values["Aegis:ModelRoster:Providers:1:Endpoint"] =
+            "https://contoso.openai.azure.com/openai/deployments/gpt-cloud/chat/completions";
+        values["Aegis:ModelRoster:Providers:1:ApiVersion"] = "2024-10-21";
+        values["Aegis:ModelRoster:Providers:1:ManagedIdentityClientId"] = clientId;
+        var factory = new FakeCredentialFactory();
+        var services = new ServiceCollection();
+        services.AddSingleton<IAzureTokenCredentialFactory>(factory);
+        var roster = services.AddAegisModelRoster(new ConfigurationBuilder().AddInMemoryCollection(values).Build());
+        var handler = new RecordingHandler(HttpStatusCode.OK);
+        services.AddHttpClient(ModelRosterServiceCollectionExtensions.HttpClientName("foundry"))
+            .ConfigurePrimaryHttpMessageHandler(() => handler);
+        using var provider = services.BuildServiceProvider();
+        var adapter = provider.GetServices<IExecutionProvider>().Single(item => item.ProviderId == "foundry");
+
+        var response = await adapter.ExecuteAsync(new ProviderExecutionRequest(
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "foundry", "gpt-cloud", AgentId,
+            AegisAgentRole.Planner, "Use example data.", "Example question."));
+
+        var entra = roster.Providers.Single(item => item.Id == "foundry");
+        Assert.Equal((ModelProviderAuthMode.EntraId, null, AzureAiTokenScopes.CognitiveServices, clientId),
+            (entra.AuthMode, entra.CredentialReference, entra.TokenScope, entra.ManagedIdentityClientId));
+        Assert.Equal(ProviderExecutionOutcome.Completed, response.Outcome);
+        Assert.Equal(("foundry", clientId), (factory.ProviderId, factory.ClientId));
+        Assert.Equal(("Bearer", "fixture-entra-token"), (handler.Scheme, handler.Credential));
+        Assert.Null(handler.ApiKey);
+    }
+
+    private sealed class FakeCredentialFactory : IAzureTokenCredentialFactory
+    {
+        public string? ProviderId { get; private set; }
+        public string? ClientId { get; private set; }
+
+        public Azure.Core.TokenCredential Create(string providerId, string? managedIdentityClientId)
+        {
+            (ProviderId, ClientId) = (providerId, managedIdentityClientId);
+            return new StaticCredential();
+        }
+
+        private sealed class StaticCredential : Azure.Core.TokenCredential
+        {
+            public override Azure.Core.AccessToken GetToken(Azure.Core.TokenRequestContext context, CancellationToken token) =>
+                new("fixture-entra-token", DateTimeOffset.UtcNow.AddHours(1));
+
+            public override ValueTask<Azure.Core.AccessToken> GetTokenAsync(
+                Azure.Core.TokenRequestContext context, CancellationToken token) =>
+                ValueTask.FromResult(GetToken(context, token));
+        }
     }
 
     [Theory]

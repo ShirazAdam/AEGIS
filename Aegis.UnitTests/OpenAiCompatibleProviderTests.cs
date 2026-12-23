@@ -190,6 +190,146 @@ public sealed class OpenAiCompatibleProviderTests
         await Assert.ThrowsAsync<TaskCanceledException>(() => CreateProvider(timeout).ExecuteAsync(CreateRequest()).AsTask());
     }
 
+    [Fact]
+    public async Task EntraIdModeSendsCachedBearerTokenForTheDocumentedScope()
+    {
+        var handler = new RecordingHandler(HttpStatusCode.OK, """{"choices":[{"message":{"content":"answer"}}]}""");
+        var credential = new FakeTokenCredential("entra-access-token", TimeSpan.FromHours(1));
+        var provider = EntraProvider(handler, credential, "https://contoso.services.ai.azure.com/openai/v1/chat/completions");
+
+        var first = await provider.ExecuteAsync(CreateRequest());
+        var second = await provider.ExecuteAsync(CreateRequest());
+
+        Assert.Equal(ProviderExecutionOutcome.Completed, first.Outcome);
+        Assert.Equal(ProviderExecutionOutcome.Completed, second.Outcome);
+        Assert.Equal(("Bearer", "entra-access-token"), (handler.Scheme, handler.Credential));
+        Assert.Null(handler.ApiKeyHeader);
+        Assert.DoesNotContain("entra-access-token", handler.Body);
+        Assert.Equal(1, credential.Calls);
+        Assert.Equal([AzureAiTokenScopes.Foundry], credential.Scopes);
+    }
+
+    [Fact]
+    public async Task EntraIdDeploymentEndpointUsesCognitiveServicesScopeAndRefreshesAfterRefusal()
+    {
+        var handler = new RecordingHandler(HttpStatusCode.Unauthorized, "denied");
+        var credential = new FakeTokenCredential("entra-access-token", TimeSpan.FromHours(1));
+        var provider = EntraProvider(handler, credential,
+            "https://contoso.openai.azure.com/openai/deployments/test-model/chat/completions", "2024-10-21");
+
+        var refused = await provider.ExecuteAsync(CreateRequest());
+        await provider.ExecuteAsync(CreateRequest());
+
+        Assert.Equal(ProviderExecutionOutcome.Rejected, refused.Outcome);
+        Assert.Equal(OpenAiCompatibleProvider.ProviderAuthenticationRejectedErrorCode, refused.ErrorCode);
+        Assert.Equal([AzureAiTokenScopes.CognitiveServices], credential.Scopes);
+        Assert.Equal(2, credential.Calls);
+    }
+
+    [Theory]
+    [InlineData("throws")]
+    [InlineData("empty")]
+    [InlineData("expired")]
+    public async Task EntraIdTokenFailureIsNotDeliveredAndSendsNothing(string failure)
+    {
+        var handler = new RecordingHandler(HttpStatusCode.OK, """{"choices":[{"message":{"content":"answer"}}]}""");
+        var credential = failure switch
+        {
+            "throws" => new FakeTokenCredential(null, TimeSpan.Zero, new InvalidOperationException("tenant detail")),
+            "empty" => new FakeTokenCredential(" ", TimeSpan.FromHours(1)),
+            _ => new FakeTokenCredential("stale-token", TimeSpan.FromMinutes(-1))
+        };
+
+        var result = await EntraProvider(handler, credential, "https://contoso.openai.azure.com/openai/v1/chat/completions")
+            .ExecuteAsync(CreateRequest());
+
+        Assert.Equal(ProviderExecutionOutcome.Rejected, result.Outcome);
+        Assert.Equal(OpenAiCompatibleProvider.ProviderCredentialUnavailableErrorCode, result.ErrorCode);
+        Assert.Null(handler.RequestUri);
+        Assert.Equal(ProviderFailureClass.NotDelivered, ProviderFailureClassifier.Classify(new ProviderExecutionException(
+            result.OperationId, result.ProviderId, result.Outcome, result.ErrorCode!, "x")));
+    }
+
+    [Theory]
+    [InlineData("https://example.test/openai/v1/chat/completions", null, false)]
+    [InlineData("https://contoso.openai.azure.com.example.test/openai/v1/chat/completions", null, false)]
+    [InlineData("https://contoso.openai.azure.com:8443/openai/v1/chat/completions", null, false)]
+    [InlineData("https://contoso.openai.azure.com/custom/chat", null, false)]
+    [InlineData("https://contoso.openai.azure.com/custom/chat", "https://management.azure.com/.default", false)]
+    [InlineData("https://contoso.openai.azure.com/custom/chat", AzureAiTokenScopes.CognitiveServices, true)]
+    [InlineData("https://contoso.openai.azure.com/openai/v1/chat/completions", null, true)]
+    public void EntraIdRequiresAnAzureAiHostAndSupportedScope(string endpoint, string? scope, bool valid)
+    {
+        var options = Options.Create(new OpenAiCompatibleProviderOptions
+        {
+            Endpoint = endpoint,
+            AuthMode = ModelProviderAuthMode.EntraId,
+            TokenScope = scope,
+            ModelIds = ["test-model"]
+        });
+        var credential = new FakeTokenCredential("token", TimeSpan.FromHours(1));
+        var create = () => new OpenAiCompatibleProvider(new HttpClient(), options, credential);
+        if (valid)
+        {
+            Assert.NotNull(create());
+        }
+        else
+        {
+            Assert.Throws<InvalidOperationException>(create);
+        }
+    }
+
+    [Fact]
+    public void EntraIdRejectsApiKeysAndMissingCredentialsAndOtherModesRejectTokenCredentials()
+    {
+        OpenAiCompatibleProviderOptions Options(ModelProviderAuthMode mode, string key) => new()
+        {
+            Endpoint = "https://contoso.openai.azure.com/openai/v1/chat/completions",
+            AuthMode = mode,
+            ApiKey = key,
+            ModelIds = ["test-model"]
+        };
+        var credential = new FakeTokenCredential("token", TimeSpan.FromHours(1));
+
+        Assert.Throws<InvalidOperationException>(() => new OpenAiCompatibleProvider(new HttpClient(),
+            Microsoft.Extensions.Options.Options.Create(Options(ModelProviderAuthMode.EntraId, "key")), credential));
+        Assert.Throws<InvalidOperationException>(() => new OpenAiCompatibleProvider(new HttpClient(),
+            Microsoft.Extensions.Options.Options.Create(Options(ModelProviderAuthMode.EntraId, string.Empty))));
+        Assert.Throws<InvalidOperationException>(() => new OpenAiCompatibleProvider(new HttpClient(),
+            Microsoft.Extensions.Options.Options.Create(Options(ModelProviderAuthMode.Bearer, "key")), credential));
+    }
+
+    private static OpenAiCompatibleProvider EntraProvider(
+        HttpMessageHandler handler, Azure.Core.TokenCredential credential, string endpoint, string? apiVersion = null) =>
+        new(new HttpClient(handler), Options.Create(new OpenAiCompatibleProviderOptions
+        {
+            Endpoint = endpoint,
+            AuthMode = ModelProviderAuthMode.EntraId,
+            ApiVersion = apiVersion,
+            ModelIds = ["test-model"]
+        }), credential);
+
+    private sealed class FakeTokenCredential(string? token, TimeSpan lifetime, Exception? failure = null)
+        : Azure.Core.TokenCredential
+    {
+        public int Calls { get; private set; }
+        public string[] Scopes { get; private set; } = [];
+
+        public override Azure.Core.AccessToken GetToken(
+            Azure.Core.TokenRequestContext requestContext, CancellationToken cancellationToken) =>
+            GetTokenAsync(requestContext, cancellationToken).AsTask().GetAwaiter().GetResult();
+
+        public override ValueTask<Azure.Core.AccessToken> GetTokenAsync(
+            Azure.Core.TokenRequestContext requestContext, CancellationToken cancellationToken)
+        {
+            Calls++;
+            Scopes = requestContext.Scopes;
+            return failure is not null
+                ? ValueTask.FromException<Azure.Core.AccessToken>(failure)
+                : ValueTask.FromResult(new Azure.Core.AccessToken(token!, DateTimeOffset.UtcNow + lifetime));
+        }
+    }
+
     private static OpenAiCompatibleProvider CreateProvider(HttpMessageHandler handler) =>
         new(new HttpClient(handler), Options.Create(new OpenAiCompatibleProviderOptions
         {

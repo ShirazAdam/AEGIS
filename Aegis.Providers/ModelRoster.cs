@@ -15,7 +15,7 @@ public enum ModelProviderKind
     /// <summary>An OpenAI-compatible server on loopback (Ollama, Foundry Local, LM Studio and similar).</summary>
     Local,
 
-    /// <summary>A Microsoft Foundry / Azure OpenAI OpenAI-compatible HTTPS endpoint.</summary>
+    /// <summary>A Microsoft Foundry / Azure OpenAI OpenAI-compatible HTTPS endpoint (API key or Entra ID).</summary>
     Foundry,
 
     /// <summary>A text model on Amazon Bedrock Runtime's Converse API.</summary>
@@ -51,6 +51,8 @@ public sealed class ModelRosterProviderOptions
     public string? Region { get; set; }
     public int? MaxOutputTokens { get; set; }
     public int? TimeoutSeconds { get; set; }
+    public string? TokenScope { get; set; }
+    public string? ManagedIdentityClientId { get; set; }
     public List<ModelRosterModelOptions> Models { get; set; } = [];
 }
 
@@ -90,7 +92,9 @@ public sealed record ModelRosterProvider(
     int TimeoutSeconds,
     IReadOnlyList<string> ModelIds,
     string? Region = null,
-    int? MaxOutputTokens = null);
+    int? MaxOutputTokens = null,
+    string? TokenScope = null,
+    string? ManagedIdentityClientId = null);
 
 public sealed record ModelRosterModel(
     string ProviderId,
@@ -241,6 +245,13 @@ public sealed class ModelRoster
             ModelProviderAuthMode? authMode = null;
             Uri? endpoint = null;
             string? credentialReference = null;
+            string? tokenScope = null;
+            if ((provider.TokenScope is not null || provider.ManagedIdentityClientId is not null) &&
+                !StringComparer.OrdinalIgnoreCase.Equals(provider.AuthMode, nameof(ModelProviderAuthMode.EntraId)))
+            {
+                throw Invalid($"Provider '{providerId}' sets TokenScope or ManagedIdentityClientId without AuthMode EntraId.");
+            }
+
             if (kind == ModelProviderKind.Bedrock)
             {
                 if (provider.Endpoint is not null || provider.AuthMode is not null ||
@@ -287,10 +298,37 @@ public sealed class ModelRoster
                 endpoint = Endpoint(provider.Endpoint, providerId, kind);
                 if (kind != ModelProviderKind.Local && authMode == ModelProviderAuthMode.None)
                 {
-                    throw Invalid($"{kind} provider '{providerId}' requires Bearer or ApiKeyHeader authentication.");
+                    throw Invalid($"{kind} provider '{providerId}' requires Bearer, ApiKeyHeader or EntraId authentication.");
                 }
 
-                if (authMode == ModelProviderAuthMode.None)
+                if (authMode == ModelProviderAuthMode.EntraId)
+                {
+                    if (kind != ModelProviderKind.Foundry)
+                    {
+                        throw Invalid($"Provider '{providerId}' can use EntraId only with Kind Foundry.");
+                    }
+
+                    if (!string.IsNullOrEmpty(provider.CredentialReference))
+                    {
+                        throw Invalid($"Entra ID provider '{providerId}' obtains tokens from Azure.Identity and must not set CredentialReference.");
+                    }
+
+                    if (!AzureAiTokenScopes.IsSupportedEndpoint(endpoint))
+                    {
+                        throw Invalid($"Entra ID provider '{providerId}' must use an HTTPS *.openai.azure.com, " +
+                                      "*.services.ai.azure.com or *.cognitiveservices.azure.com endpoint on the default port.");
+                    }
+
+                    tokenScope = AzureAiTokenScopes.Resolve(endpoint, provider.TokenScope) ?? throw Invalid(
+                        $"Entra ID provider '{providerId}' needs TokenScope '{AzureAiTokenScopes.Foundry}' or " +
+                        $"'{AzureAiTokenScopes.CognitiveServices}' when the endpoint path does not identify one.");
+                    if (provider.ManagedIdentityClientId is not null &&
+                        !Guid.TryParseExact(provider.ManagedIdentityClientId, "D", out _))
+                    {
+                        throw Invalid($"Entra ID provider '{providerId}' ManagedIdentityClientId must be a client ID GUID.");
+                    }
+                }
+                else if (authMode == ModelProviderAuthMode.None)
                 {
                     if (!string.IsNullOrEmpty(provider.CredentialReference))
                     {
@@ -344,7 +382,9 @@ public sealed class ModelRoster
                 timeout,
                 modelIds.AsReadOnly(),
                 provider.Region,
-                provider.MaxOutputTokens));
+                provider.MaxOutputTokens,
+                tokenScope,
+                provider.ManagedIdentityClientId));
         }
 
         if (models.Count > MaximumModels)

@@ -5,6 +5,8 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Aegis.Agents;
+using Azure.Core;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 
 namespace Aegis.Providers;
@@ -21,7 +23,13 @@ public enum ModelProviderAuthMode
     ApiKeyHeader,
 
     /// <summary>No credential; permitted only for loopback endpoints such as local model servers.</summary>
-    None
+    None,
+
+    /// <summary>
+    /// <c>Authorization: Bearer &lt;Microsoft Entra ID access token&gt;</c> from an Azure.Identity token credential;
+    /// permitted only for Microsoft Foundry and Azure OpenAI hosts.
+    /// </summary>
+    EntraId
 }
 
 public sealed class OpenAiCompatibleProviderOptions
@@ -33,6 +41,9 @@ public sealed class OpenAiCompatibleProviderOptions
     public int TimeoutSeconds { get; set; } = 90;
     public ModelProviderAuthMode AuthMode { get; set; } = ModelProviderAuthMode.Bearer;
     public string? ApiVersion { get; set; }
+
+    /// <summary>Entra ID token scope; null selects the documented scope for the endpoint path.</summary>
+    public string? TokenScope { get; set; }
 }
 
 public sealed class OpenAiCompatibleProvider : IExecutionProvider
@@ -43,15 +54,36 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
     /// <summary>The endpoint explicitly refused the credential (HTTP 401 or 403).</summary>
     public const string ProviderAuthenticationRejectedErrorCode = "ProviderAuthenticationRejected";
 
+    /// <summary>No access token could be obtained, so no request was sent.</summary>
+    public const string ProviderCredentialUnavailableErrorCode = "ProviderCredentialUnavailable";
+
     private const int MaximumResponseBytes = 4 * 1024 * 1024;
+    private static readonly TimeSpan TokenRefreshMargin = TimeSpan.FromMinutes(5);
     private readonly HttpClient _httpClient;
     private readonly Uri _endpoint;
     private readonly string _apiKey;
     private readonly ModelProviderAuthMode _authMode;
+    private readonly TokenCredential? _tokenCredential;
+    private readonly TokenRequestContext _tokenRequest;
+    private readonly SemaphoreSlim _tokenGate = new(1, 1);
+    private AccessToken? _cachedToken;
 
+    [ActivatorUtilitiesConstructor]
     public OpenAiCompatibleProvider(
         HttpClient httpClient,
         IOptions<OpenAiCompatibleProviderOptions> options)
+        : this(httpClient, options, tokenCredential: null)
+    {
+    }
+
+    /// <summary>
+    /// Creates the adapter. <paramref name="tokenCredential"/> is required for, and only accepted with,
+    /// <see cref="ModelProviderAuthMode.EntraId"/>.
+    /// </summary>
+    public OpenAiCompatibleProvider(
+        HttpClient httpClient,
+        IOptions<OpenAiCompatibleProviderOptions> options,
+        TokenCredential? tokenCredential)
     {
         _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
         ArgumentNullException.ThrowIfNull(options);
@@ -66,14 +98,32 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
         }
 
         if (!Enum.IsDefined(value.AuthMode) ||
-            (value.AuthMode == ModelProviderAuthMode.None
-                ? !string.IsNullOrEmpty(value.ApiKey) || !endpoint.IsLoopback
-                : string.IsNullOrWhiteSpace(value.ApiKey) || value.ApiKey.Any(char.IsControl)) ||
+            value.AuthMode switch
+            {
+                ModelProviderAuthMode.None => !string.IsNullOrEmpty(value.ApiKey) || !endpoint.IsLoopback,
+                ModelProviderAuthMode.EntraId => !string.IsNullOrEmpty(value.ApiKey) || tokenCredential is null,
+                _ => string.IsNullOrWhiteSpace(value.ApiKey) || value.ApiKey.Any(char.IsControl)
+            } ||
+            (value.AuthMode != ModelProviderAuthMode.EntraId && (tokenCredential is not null || value.TokenScope is not null)) ||
             value.TimeoutSeconds is < 1 or > 600)
         {
             throw new InvalidOperationException(
                 "The OpenAI-compatible authentication mode, API key and timeout configuration are invalid " +
-                "(unauthenticated access is permitted only for loopback endpoints).");
+                "(unauthenticated access is permitted only for loopback endpoints; Entra ID requires a token credential " +
+                "and no API key).");
+        }
+
+        if (value.AuthMode == ModelProviderAuthMode.EntraId)
+        {
+            var scope = AzureAiTokenScopes.Resolve(endpoint, value.TokenScope);
+            if (!AzureAiTokenScopes.IsSupportedEndpoint(endpoint) || scope is null)
+            {
+                throw new InvalidOperationException(
+                    "Entra ID authentication requires an HTTPS Foundry or Azure OpenAI endpoint and a supported token scope.");
+            }
+
+            _tokenCredential = tokenCredential;
+            _tokenRequest = new TokenRequestContext([scope]);
         }
 
         if (value.ApiVersion is not null)
@@ -147,6 +197,22 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
         currentParts.Add(userContent);
         messages.Add(new { role = "user", content = string.Join(ProviderConversationHistory.PartSeparator, currentParts) });
 
+        string? accessToken = null;
+        if (_authMode == ModelProviderAuthMode.EntraId)
+        {
+            accessToken = await GetAccessTokenAsync(cancellationToken);
+            if (accessToken is null)
+            {
+                // No request was built or sent: definitely not delivered.
+                return new ProviderExecutionResponse(
+                    request.OperationId,
+                    ProviderId,
+                    ProviderExecutionOutcome.Rejected,
+                    ProviderCost.Unknown,
+                    errorCode: ProviderCredentialUnavailableErrorCode);
+            }
+        }
+
         using var message = new HttpRequestMessage(HttpMethod.Post, _endpoint);
         switch (_authMode)
         {
@@ -155,6 +221,9 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
                 break;
             case ModelProviderAuthMode.ApiKeyHeader:
                 message.Headers.TryAddWithoutValidation("api-key", _apiKey);
+                break;
+            case ModelProviderAuthMode.EntraId:
+                message.Headers.Authorization = new AuthenticationHeaderValue("Bearer", accessToken);
                 break;
         }
 
@@ -192,6 +261,11 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
         using var response = sent;
         if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
         {
+            if (_authMode == ModelProviderAuthMode.EntraId)
+            {
+                await InvalidateTokenAsync(accessToken!);
+            }
+
             // An explicit credential refusal: the endpoint did not execute the model request.
             return new ProviderExecutionResponse(
                 request.OperationId,
@@ -242,6 +316,76 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
             output: content,
             usage: usage,
             providerRequestId: GetRequestId(response));
+    }
+
+    /// <summary>
+    /// Returns a cached or newly acquired token, or null when acquisition fails. Credential errors are not logged or
+    /// surfaced because their messages can contain environment details; caller cancellation is propagated.
+    /// </summary>
+    private async ValueTask<string?> GetAccessTokenAsync(CancellationToken cancellationToken)
+    {
+        await _tokenGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_cachedToken is { } cached && IsUsable(cached))
+            {
+                return cached.Token;
+            }
+
+            _cachedToken = null;
+            AccessToken token;
+            try
+            {
+                token = await _tokenCredential!.GetTokenAsync(_tokenRequest, cancellationToken);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+
+            if (string.IsNullOrWhiteSpace(token.Token) || token.Token.Any(character => char.IsControl(character) || character == ' ') ||
+                token.ExpiresOn <= DateTimeOffset.UtcNow)
+            {
+                return null;
+            }
+
+            if (IsUsable(token))
+            {
+                _cachedToken = token;
+            }
+
+            return token.Token;
+        }
+        finally
+        {
+            _tokenGate.Release();
+        }
+    }
+
+    private async ValueTask InvalidateTokenAsync(string rejectedToken)
+    {
+        await _tokenGate.WaitAsync(CancellationToken.None);
+        try
+        {
+            if (_cachedToken is { } cached && StringComparer.Ordinal.Equals(cached.Token, rejectedToken))
+            {
+                _cachedToken = null;
+            }
+        }
+        finally
+        {
+            _tokenGate.Release();
+        }
+    }
+
+    private static bool IsUsable(AccessToken token)
+    {
+        var now = DateTimeOffset.UtcNow;
+        return token.ExpiresOn - TokenRefreshMargin > now && (token.RefreshOn is not { } refreshOn || refreshOn > now);
     }
 
     /// <summary>
