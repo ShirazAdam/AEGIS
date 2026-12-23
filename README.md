@@ -418,6 +418,17 @@ Supply `InputSchema` as a single-line JSON string. Startup fails for any of the 
 
 Calls also require `UseMcpServer` and `InvokeTool` (`serverId/toolId`) grants. No remote server, endpoint or credential is configured by default.
 
+#### Recommended server: Microsoft Learn (API 1.0.23)
+
+[`samples/mcp/microsoft-learn.appsettings.json`](samples/mcp/microsoft-learn.appsettings.json) registers the public, read-only [Microsoft Learn MCP Server](https://learn.microsoft.com/en-us/training/support/mcp) as configuration only. It is not loaded by default: merge its `Aegis:Mcp` section into the host's configuration (for example an environment-specific `appsettings.<Environment>.json`) to opt in.
+
+- Endpoint `https://learn.microsoft.com/api/mcp`, Streamable HTTP, `AuthMode: None` and no credential, as Microsoft documents.
+- Pinned tools `microsoft_docs_search` (`query`), `microsoft_docs_fetch` (`url`) and `microsoft_code_sample_search` (`query`, optional `language`), recorded from the [developer reference](https://learn.microsoft.com/en-us/training/support/mcp-developer-reference) and the [MicrosoftDocs/mcp](https://github.com/MicrosoftDocs/mcp) tool table with `ToolDefinitionsPinnedOn: 2026-12-23`. Microsoft deliberately does not publish exact request schemas and says tools may change, so `VerifyToolDefinitions` is on: every call first compares the advertised `tools/list` schema exactly (`JsonElement.DeepEquals`) with the pin and fails closed on any difference. Before relying on it, compare the pins with a live `tools/list` (for example with MCP Inspector), update the pinned JSON and date, and confirm `ProtocolVersion` (`2025-11-25` is pinned; the server's negotiated revision must match). No test contacts the server.
+- `Aegis:Mcp:AgentToolGrants` grants the three tools to the single agent `learn-research-agent` with role `Sme` only. Grants must name a pinned tool on a registered server (the schema is taken from the pin), may not name the reserved `goal-worker` agent, and an agent's grants must share one role. The goal worker never receives MCP tools.
+- Grants select mappings only; each call still needs execution-scope permissions for that tenant and subject in `Aegis:Authorization:Grants`: `agent.invoke` on `Agent`/`learn-research-agent`, `mcp.server.use` on `McpServer`/`microsoft-learn` and `tool.invoke` on `Tool`/`microsoft-learn/<toolId>`.
+
+Substitution depends only on abstractions: `IMcpServerRegistrationSource` (descriptor, endpoint, transport settings and pinned schemas, read from configuration by default), `IMcpTransport` (Streamable HTTP by default), `IMcpCredentialResolver` (configuration lookup by default) and `IAgentMcpToolGrantPolicy` (configured grants, consumed by `AgentFrameworkAgentFactory` when no explicit mappings are passed). Each default is registered with `TryAdd`, so a host can register its own implementation first. To replace Microsoft Learn with, for example, the GitHub MCP server, change only configuration: set `ServerId`, `Endpoint` (from GitHub's current documentation), `AuthMode: Bearer` and `CredentialReference: McpSecrets:GitHub` (the token supplied through an environment variable or secret store), pin the read-only tools you intend to allow from its `tools/list`, and point the grants and authorisation permissions at the new server ID.
+
 Not yet supported:
 
 - MCP resources, prompts, sampling, elicitation and multi-round-trip input.

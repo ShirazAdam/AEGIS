@@ -36,6 +36,7 @@ public sealed class AgentFrameworkAgentFactory
     private readonly IGrainFactory _grainFactory;
     private readonly IDataContextProvider? _dataContextProvider;
     private readonly IMcpRegistry? _mcpRegistry;
+    private readonly IAgentMcpToolGrantPolicy? _mcpToolGrantPolicy;
 
     public AgentFrameworkAgentFactory(
         ICurrentExecutionScopeAccessor scopeAccessor,
@@ -43,7 +44,8 @@ public sealed class AgentFrameworkAgentFactory
         IAuditEventStore auditEventStore,
         IGrainFactory grainFactory,
         IDataContextProvider? dataContextProvider = null,
-        IMcpRegistry? mcpRegistry = null)
+        IMcpRegistry? mcpRegistry = null,
+        IAgentMcpToolGrantPolicy? mcpToolGrantPolicy = null)
     {
         _scopeAccessor = scopeAccessor ?? throw new ArgumentNullException(nameof(scopeAccessor));
         _operationExecutor = operationExecutor ?? throw new ArgumentNullException(nameof(operationExecutor));
@@ -51,6 +53,7 @@ public sealed class AgentFrameworkAgentFactory
         _grainFactory = grainFactory ?? throw new ArgumentNullException(nameof(grainFactory));
         _dataContextProvider = dataContextProvider;
         _mcpRegistry = mcpRegistry;
+        _mcpToolGrantPolicy = mcpToolGrantPolicy;
     }
 
     public ConversationAgent CreateConversationAgent(
@@ -110,7 +113,9 @@ public sealed class AgentFrameworkAgentFactory
             throw new ArgumentException("MCP functions must be supplied as approved mappings, not as local tools.", nameof(tools));
         }
 
-        var mcpFunctions = CreateMcpFunctions(options.AgentId, mcpTools);
+        var mcpFunctions = CreateMcpFunctions(
+            options.AgentId,
+            mcpTools ?? _mcpToolGrantPolicy?.GetMappings(options.AgentId, role));
         var functionNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (toolList.Select(tool => tool.Name).Concat(mcpFunctions.Select(function => function.Name))
             .Any(name => !functionNames.Add(name)))

@@ -73,6 +73,10 @@ Every kind honours each model's `MaximumDataClassification` ceiling and the shar
 
 Recovery lookup (API 1.0.22): only `OpenAiCompatible` or `Foundry` entries on an OpenAI v1 Chat Completions endpoint (path ending `/v1/chat/completions`, no `ApiVersion`) can opt in with `RecoveryLookup: StoredCompletions` and a non-secret `RecoveryNamespace`. This sends `store: true`, so the provider retains prompts and outputs for its own retention period; none of the sample profiles enable it. `Anthropic`, `Bedrock`, `Local`, `WindowsMl` and classic Azure `api-version` deployments have no scoped lookup and stay operator-resolved. See the [handover](../docs/AEGIS-HANDOVER.md#provider-recovery-lookups-api-1022).
 
+### Remote MCP sample
+
+[`mcp/microsoft-learn.appsettings.json`](mcp/microsoft-learn.appsettings.json) is an opt-in `Aegis:Mcp` section for the main API (not the samples host) that registers the public Microsoft Learn MCP server and grants its three read-only tools to `learn-research-agent` only. It is not loaded automatically, contains no credentials and refuses calls until its pinned schemas are refreshed from a live `tools/list`. See the [README](../README.md#recommended-server-microsoft-learn-api-1023).
+
 ### Windows ML on-device setup
 
 On Windows build 18362 or later with an x64 or Arm64 process, provide a trusted, already-downloaded ONNX Runtime GenAI chat model built for CPU execution. The directory on a fixed local drive must contain `genai_config.json`, its model and tokenizer assets, and the model's compatible Jinja chat template saved as `chat_template.jinja`. The template must accept `system`, `user` and `assistant` text messages and an assistant generation prompt. Keep model assets and any linked files local; do not use untrusted models or templates. Use a model with a context of at least 3,072 tokens to support the full configured limits. `local-onnx-chat` is a roster alias, not a model download ID.

@@ -48,7 +48,7 @@ public sealed class AnthropicProviderTests
         Assert.Contains(ProviderConversationHistory.OmissionNotice, root.GetProperty("system").GetString());
         var messages = root.GetProperty("messages").EnumerateArray().Select(message => (
             Role: message.GetProperty("role").GetString(),
-            Texts: message.GetProperty("content").EnumerateArray().Select(block => block.GetProperty("text").GetString()).ToArray()))
+            Texts: message.GetProperty("content").EnumerateArray().Select(block => block.GetProperty("text").GetString()!).ToArray()))
             .ToArray();
         Assert.Equal(["user", "assistant", "user"], messages.Select(message => message.Role));
         Assert.Equal(["u1", "u2"], messages[0].Texts);

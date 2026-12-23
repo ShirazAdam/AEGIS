@@ -274,6 +274,39 @@ public sealed partial class OrleansRuntimeTests
         await Task.CompletedTask;
     }
 
+    [Fact]
+    public async Task GrantPolicySuppliesMappingsOnlyToTheGrantedAgentAndRole()
+    {
+        const string agentId = "mcp-agent";
+        var lookup = new InProcessMcpTool("lookup", LookupSchema, (_, _) => JsonSerializer.SerializeToElement(new { ok = true }));
+        var harness = CreateMcpHarness([lookup]);
+        var policy = new StaticAgentMcpToolGrantPolicy(
+            [new AgentMcpToolGrant(agentId, AegisAgentRole.Sme, Mapping("lookup_record", "lookup"))]);
+        var factory = new AgentFrameworkAgentFactory(
+            new TestExecutionScopeAccessor(), harness.Executor, _auditStore, _cluster.GrainFactory,
+            mcpRegistry: harness.Registry, mcpToolGrantPolicy: policy);
+        var scope = await ResolveMcpScopeAsync(agentId, ["lookup"]);
+        RuntimeTestServices.Scope = scope;
+        var options = new AgentFrameworkAgentOptions(agentId, McpModelId, "Use approved tools.");
+
+        var granted = new ScriptedChatClient(
+            Calls(("call-granted", "lookup_record", new Dictionary<string, object?> { ["query"] = "alpha" })), Text("done"));
+        await factory.CreateSmeAgent(granted, options)
+            .InvokeAsync(new AgentInvocationRequest(scope.TenantId, scope.ExecutionId, Guid.NewGuid(), "find"));
+        Assert.Contains(granted.Requests[0].Tools, tool => tool == "lookup_record");
+        Assert.Single(lookup.Calls);
+
+        var otherRole = new ScriptedChatClient(Text("no tools"));
+        await factory.CreatePlannerAgent(otherRole, options)
+            .InvokeAsync(new AgentInvocationRequest(scope.TenantId, scope.ExecutionId, Guid.NewGuid(), "plan"));
+        Assert.DoesNotContain(otherRole.Requests[0].Tools, tool => tool == "lookup_record");
+
+        var otherAgent = new ScriptedChatClient();
+        Assert.Empty(policy.GetMappings("goal-worker", AegisAgentRole.Sme));
+        _ = factory.CreateSmeAgent(otherAgent, new AgentFrameworkAgentOptions("mcp-config-agent", McpModelId, "No grants."));
+        Assert.Single(lookup.Calls);
+    }
+
     private McpHarness CreateMcpHarness(IReadOnlyList<InProcessMcpTool> tools, params IMcpServer[] additionalServers)
     {
         var rules = new List<GovernancePolicyRule>();

@@ -21,7 +21,7 @@ public sealed class StoredCompletionRecoveryTests
         var optedIn = new ScriptedHandler(Completion("answer"));
         await Provider(optedIn, store: true).ExecuteAsync(Request(key));
 
-        using var body = JsonDocument.Parse(optedIn.Bodies.Single());
+        using var body = JsonDocument.Parse(optedIn.Bodies.Single()!);
         Assert.True(body.RootElement.GetProperty("store").GetBoolean());
         var metadata = body.RootElement.GetProperty("metadata");
         Assert.Equal(OpenAiCompatibleProvider.OperationTag(key), metadata.GetProperty("aegis_operation").GetString());
@@ -30,7 +30,7 @@ public sealed class StoredCompletionRecoveryTests
 
         var standard = new ScriptedHandler(Completion("answer"));
         await Provider(standard, store: false).ExecuteAsync(Request(key));
-        using var standardBody = JsonDocument.Parse(standard.Bodies.Single());
+        using var standardBody = JsonDocument.Parse(standard.Bodies.Single()!);
         Assert.False(standardBody.RootElement.TryGetProperty("store", out _));
         Assert.False(standardBody.RootElement.TryGetProperty("metadata", out _));
     }
