@@ -1013,10 +1013,12 @@ public sealed class SqlServerGoalWorkStore : IGoalWorkStore
             cancellationToken);
         long sequenceNumber;
         string previousHash;
+        // The execution application lock serialises sequencing; a serializable range lock here would let
+        // concurrent work transactions for neighbouring executions deadlock each other.
         await using (var latestCommand = new SqlCommand(
             """
             SELECT TOP (1) SequenceNumber, EventHash
-            FROM dbo.ExecutionAuditEvents
+            FROM dbo.ExecutionAuditEvents WITH (READCOMMITTEDLOCK)
             WHERE TenantId = @TenantId AND ExecutionId = @ExecutionId
             ORDER BY SequenceNumber DESC;
             """,

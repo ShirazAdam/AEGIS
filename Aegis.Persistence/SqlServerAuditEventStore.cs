@@ -31,8 +31,10 @@ public sealed class SqlServerAuditEventStore : IAuditEventStore
 
         await using var connection = new SqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
+        // The execution application lock serialises sequencing. Serializable key-range locks on the shared
+        // tenant/event index made concurrent appends for different executions deadlock each other.
         await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(
-            IsolationLevel.Serializable,
+            IsolationLevel.ReadCommitted,
             cancellationToken);
 
         var lockResource = $"Aegis.Audit:{auditEvent.TenantId:D}:{auditEvent.ExecutionId:D}";

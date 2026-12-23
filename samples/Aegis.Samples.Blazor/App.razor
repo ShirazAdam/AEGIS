@@ -1,0 +1,19 @@
+@page "/"
+
+<!DOCTYPE html>
+<html lang="en-GB">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <base href="/" />
+    <title>AEGIS sample chat</title>
+</head>
+<body>
+    <main>
+        <h1>AEGIS sample chat</h1>
+        <p>Use demonstration data only. This conversation is shared with the desktop client.</p>
+        <Chat @rendermode="new InteractiveServerRenderMode(prerender: false)" />
+    </main>
+    <script src="_framework/blazor.web.js"></script>
+</body>
+</html>

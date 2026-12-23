@@ -42,7 +42,8 @@ public sealed class ModelRosterTests
         "duplicate-provider", "duplicate-model", "unknown-role", "invalid-role-name", "duplicate-role",
         "invalid-classification", "unknown-classification", "numeric-classification", "unprioritised-model",
         "priority-without-role", "unknown-priority-route", "local-remote-endpoint", "foundry-http",
-        "foundry-unauthenticated", "missing-credential-reference", "secret-like-credential-reference",
+        "foundry-unauthenticated", "compatible-http", "compatible-unauthenticated",
+        "missing-credential-reference", "secret-like-credential-reference",
         "endpoint-query", "partial-cost", "no-roles"
     ];
 
@@ -69,6 +70,8 @@ public sealed class ModelRosterTests
             case "local-remote-endpoint": laptop.Endpoint = "http://192.0.2.10:11434/v1/chat/completions"; break;
             case "foundry-http": foundry.Endpoint = "http://127.0.0.1/openai/v1/chat/completions"; break;
             case "foundry-unauthenticated": foundry.AuthMode = "None"; foundry.CredentialReference = null; break;
+            case "compatible-http": foundry.Kind = "OpenAiCompatible"; foundry.Endpoint = "http://localhost/v1/chat/completions"; break;
+            case "compatible-unauthenticated": foundry.Kind = "OpenAiCompatible"; foundry.AuthMode = "None"; foundry.CredentialReference = null; break;
             case "missing-credential-reference": foundry.CredentialReference = null; break;
             case "secret-like-credential-reference": foundry.CredentialReference = "sk live/abc=="; break;
             case "endpoint-query": foundry.Endpoint += "?api-key=abc"; break;
@@ -113,6 +116,36 @@ public sealed class ModelRosterTests
         var exception = Assert.Throws<ModelRosterValidationException>(() =>
             new ServiceCollection().AddAegisModelRoster(new ConfigurationBuilder().AddInMemoryCollection(values).Build()));
         Assert.Contains("Aegis:Secrets:Foundry", exception.Message);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.OK, ProviderExecutionOutcome.Completed)]
+    [InlineData(HttpStatusCode.Unauthorized, ProviderExecutionOutcome.Rejected)]
+    [InlineData(HttpStatusCode.InternalServerError, ProviderExecutionOutcome.Uncertain)]
+    public async Task CompatibleHttpsProviderUsesReferencedCredentialsAndPreservesDeliverySemantics(
+        HttpStatusCode status, ProviderExecutionOutcome expected)
+    {
+        const string endpoint = "https://models.example.test/v1/chat/completions";
+        const string credential = "fixture-secret";
+        var values = RosterConfiguration();
+        values["Aegis:ModelRoster:Providers:1:Kind"] = "OpenAiCompatible";
+        values["Aegis:ModelRoster:Providers:1:Endpoint"] = endpoint;
+        values["Aegis:ModelRoster:Providers:1:AuthMode"] = "Bearer";
+        values["Aegis:Secrets:Foundry"] = credential;
+        var services = new ServiceCollection();
+        services.AddAegisModelRoster(new ConfigurationBuilder().AddInMemoryCollection(values).Build());
+        var handler = new RecordingHandler(status);
+        services.AddHttpClient(ModelRosterServiceCollectionExtensions.HttpClientName("foundry"))
+            .ConfigurePrimaryHttpMessageHandler(() => handler);
+        using var provider = services.BuildServiceProvider();
+        var adapter = provider.GetServices<IExecutionProvider>().Single(item => item.ProviderId == "foundry");
+        var response = await adapter.ExecuteAsync(new ProviderExecutionRequest(
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "foundry", "gpt-cloud", AgentId,
+            AegisAgentRole.Planner, "Use example data.", "Example question."));
+
+        Assert.Equal(expected, response.Outcome);
+        Assert.Equal((new Uri(endpoint), "Bearer", credential), (handler.Endpoint, handler.Scheme, handler.Credential));
+        Assert.DoesNotContain(credential, handler.Body, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -498,15 +531,23 @@ public sealed class ModelRosterTests
 
         public int Calls => _calls;
         public string? ApiKey { get; private set; }
+        public Uri? Endpoint { get; private set; }
+        public string? Scheme { get; private set; }
+        public string? Credential { get; private set; }
+        public string Body { get; private set; } = string.Empty;
 
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref _calls);
             ApiKey = request.Headers.TryGetValues("api-key", out var values) ? values.Single() : null;
-            return Task.FromResult(new HttpResponseMessage(status)
+            Endpoint = request.RequestUri;
+            Scheme = request.Headers.Authorization?.Scheme;
+            Credential = request.Headers.Authorization?.Parameter;
+            Body = request.Content is null ? string.Empty : await request.Content.ReadAsStringAsync(cancellationToken);
+            return new HttpResponseMessage(status)
             {
                 Content = new StringContent("""{"choices":[{"message":{"content":"routed answer"}}]}""", Encoding.UTF8, "application/json")
-            });
+            };
         }
     }
 

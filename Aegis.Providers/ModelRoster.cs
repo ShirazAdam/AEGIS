@@ -19,7 +19,13 @@ public enum ModelProviderKind
     Foundry,
 
     /// <summary>A text model on Amazon Bedrock Runtime's Converse API.</summary>
-    Bedrock
+    Bedrock,
+
+    /// <summary>An authenticated OpenAI-compatible HTTPS endpoint.</summary>
+    OpenAiCompatible,
+
+    /// <summary>A host-registered, in-process Windows ML text model.</summary>
+    WindowsMl
 }
 
 public sealed class ModelRosterOptions
@@ -256,18 +262,32 @@ public sealed class ModelRoster
                                   $"{BedrockProvider.MaximumOutputTokens}.");
                 }
             }
+            else if (kind == ModelProviderKind.WindowsMl)
+            {
+                if (provider.Endpoint is not null || provider.AuthMode is not null ||
+                    provider.CredentialReference is not null || provider.ApiVersion is not null ||
+                    provider.Region is not null)
+                {
+                    throw Invalid($"Windows ML provider '{providerId}' does not accept connection or authentication settings.");
+                }
+
+                if (provider.MaxOutputTokens is not >= 1 or > 1024 || provider.Models is not { Count: 1 })
+                {
+                    throw Invalid($"Windows ML provider '{providerId}' requires one model and MaxOutputTokens between 1 and 1024.");
+                }
+            }
             else
             {
                 if (provider.Region is not null || provider.MaxOutputTokens is not null)
                 {
-                    throw Invalid($"Provider '{providerId}' can set Region and MaxOutputTokens only for Bedrock.");
+                    throw Invalid($"Provider '{providerId}' does not accept Region or MaxOutputTokens.");
                 }
 
                 authMode = ParseEnum<ModelProviderAuthMode>(provider.AuthMode, $"provider '{providerId}' AuthMode");
                 endpoint = Endpoint(provider.Endpoint, providerId, kind);
-                if (kind == ModelProviderKind.Foundry && authMode == ModelProviderAuthMode.None)
+                if (kind != ModelProviderKind.Local && authMode == ModelProviderAuthMode.None)
                 {
-                    throw Invalid($"Foundry provider '{providerId}' requires Bearer or ApiKeyHeader authentication.");
+                    throw Invalid($"{kind} provider '{providerId}' requires Bearer or ApiKeyHeader authentication.");
                 }
 
                 if (authMode == ModelProviderAuthMode.None)
@@ -400,6 +420,11 @@ public sealed class ModelRoster
 
         var modelId = Identifier(model.Id, $"model Id under provider '{providerId}'", 191, allowSlash: true);
         var routeId = $"{providerId}/{modelId}";
+        if (providerKind == ModelProviderKind.WindowsMl && model.SupportsTools is true)
+        {
+            throw Invalid($"Windows ML model '{routeId}' does not support tools.");
+        }
+
         if (providerKind == ModelProviderKind.Bedrock &&
             (model.SupportsTools is true ||
              (modelId.StartsWith("arn:", StringComparison.Ordinal) && modelId.Contains(":prompt/", StringComparison.Ordinal))))
@@ -467,7 +492,7 @@ public sealed class ModelRoster
                 model.LatencyMilliseconds,
                 model.ContextWindowTokens,
                 model.ReasoningQuality,
-                providerKind == ModelProviderKind.Bedrock ? false : model.SupportsTools,
+                providerKind is ModelProviderKind.Bedrock or ModelProviderKind.WindowsMl ? false : model.SupportsTools,
                 model.CodeGenerationQuality,
                 model.EvidenceSource,
                 model.EvidenceObservedAt);
@@ -521,9 +546,9 @@ public sealed class ModelRoster
             throw Invalid($"Local provider '{providerId}' must use a loopback endpoint.");
         }
 
-        if (kind == ModelProviderKind.Foundry && endpoint.Scheme != "https")
+        if (kind != ModelProviderKind.Local && endpoint.Scheme != "https")
         {
-            throw Invalid($"Foundry provider '{providerId}' must use HTTPS.");
+            throw Invalid($"{kind} provider '{providerId}' must use HTTPS.");
         }
 
         return endpoint;

@@ -1,0 +1,71 @@
+# AEGIS sample applications
+
+These are single-user, loopback-only demonstrations, not production hosts. Use demonstration data only. The ASP.NET Core host holds all provider credentials, creates a trusted local demo identity, applies model and agent grants and policy, and records in-memory audit and execution-graph decisions. The two clients share a single conversation in the API process. Its last 20 turns are retained in memory; its highest classification is not lowered by eviction. Restart the API to reset the conversation. These samples do not enable the production goal worker, SQL catalogue or Orleans persistence.
+
+## Run offline
+
+Install the .NET 11 SDK. From the repository root, start the API and then a client in separate terminals:
+
+```powershell
+dotnet run --project samples\Aegis.Samples.AspNet
+dotnet run --project samples\Aegis.Samples.Blazor
+dotnet run --project samples\Aegis.Samples.Wpf
+```
+
+| Project | Demonstrates |
+|---|---|
+| `Aegis.Samples.AspNet` | `POST /prompt` for a role and classification, `GET /history`, and `GET /models` for routes and classifications only. Listens at `http://127.0.0.1:5180`. The default echo transport runs in-process, with no cloud account or model required. |
+| `Aegis.Samples.Blazor` | Open `http://127.0.0.1:5181`; choose a role and classification, send a prompt, or refresh shared history. The Blazor server calls the API and the browser holds no provider keys. |
+| `Aegis.Samples.Wpf` | Windows desktop client for the same API. Both clients label responses and history with the provider and model. |
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:5180/prompt -Method Post -ContentType application/json `
+  -Body '{"role":"planner","prompt":"Illustrate a two-step plan.","classification":"Public"}'
+```
+
+AEGIS targets Windows. `Aegis.sln` includes all samples, including the WPF desktop client. Run `dotnet build Aegis.sln -m:1` to build them and `dotnet test Aegis.sln --no-restore -m:1` to run the suite, including the offline sample smoke tests.
+
+## Configure a provider
+
+The ASP.NET project contains `appsettings.<Profile>.json` files. Replace every `REPLACE_WITH_…` model ID in both `Providers[].Models[].Id` and `Roles[].Priority[]`, and replace placeholder resource hosts/ports. A model selection is an operator input, not a pre-validated claim about capabilities. Use the complete Chat Completions endpoint rather than the SDK base URL. Start only one profile at a time:
+
+```powershell
+$env:DOTNET_ENVIRONMENT = 'OpenAI'
+$env:SampleSecrets__OpenAI = '<key from your development secret store>'
+try { dotnet run --project samples\Aegis.Samples.AspNet }
+finally {
+    Remove-Item Env:SampleSecrets__OpenAI
+    Remove-Item Env:DOTNET_ENVIRONMENT
+}
+```
+
+Alternatively use `dotnet user-secrets set 'SampleSecrets:OpenAI' '<key>' --project samples\Aegis.Samples.AspNet` in a secure local terminal. User Secrets are for development, not an encrypted vault. `CredentialReference` names a configuration key, never a credential value. Do not copy secrets into profile files or configure them in either client. Connection profiles are not exercised against live providers by the tests.
+
+| Profile | Support and operator inputs |
+|---|---|
+| `Foundry` | OpenAI-compatible Foundry v1 Chat Completions on `https://<resource>.services.ai.azure.com/openai/v1/`; API key via `SampleSecrets:Foundry`. Use a deployment that supports Chat Completions and its deployment name. |
+| `AzureOpenAI` | OpenAI-compatible Azure OpenAI v1 Chat Completions on `https://<resource>.openai.azure.com/openai/v1/`; API key via `SampleSecrets:AzureOpenAI`. Use the deployment name. Microsoft Entra ID is supported by the service but automatic token acquisition and refresh are not implemented by this adapter. |
+| `Bedrock` | Native, non-streaming Converse using the AWS SDK's default credential chain. Select an authorised AWS profile or workload role, the region, a Converse-capable model ID or inference profile ID, and `MaxOutputTokens`. The role needs `bedrock:InvokeModel` on the selected resources, including relevant destinations for cross-region profiles. The profile does not store AWS keys. |
+| `OpenAI` | OpenAI Chat Completions at `https://api.openai.com/v1/`, with a Bearer key via `SampleSecrets:OpenAI`. The Responses API is not demonstrated. |
+| `Claude` | [Anthropic's OpenAI compatibility layer](https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk), using a workspace-scoped Developer API key via `SampleSecrets:Anthropic`. Native Anthropic Messages and keys requiring a separate workspace header are not supported here. Alternatively deploy an eligible Claude model on Bedrock or a Foundry endpoint that exposes Chat Completions. |
+| `DeepSeek` | OpenAI-compatible Chat Completions at `https://api.deepseek.com`, Bearer key via `SampleSecrets:DeepSeek`. |
+| `Mistral` | Chat Completions via the compatible request format, Bearer key via `SampleSecrets:Mistral`. |
+| `Gemini` | Gemini's OpenAI-compatible Chat Completions endpoint, Bearer key via `SampleSecrets:Gemini`. The native Gemini API is not used. |
+| `Local` | OpenAI-compatible loopback HTTP. Ollama commonly uses `http://127.0.0.1:11434/v1/chat/completions`; for LM Studio, use the actual loopback address and port reported by its server. Supply the loaded model ID. |
+| `FoundryLocal` | OpenAI-compatible loopback HTTP. Load a model, then run `foundry server status` (`foundry service status` on earlier CLI versions) or use the Foundry Local SDK to obtain the dynamic endpoint. Replace `http://localhost:1` with the reported address, ensuring `/v1/chat/completions` appears exactly once, and use the loaded model's exposed ID. No credential is needed. |
+| `WindowsMl` | Native, in-process Windows ML inference via ONNX Runtime GenAI, with no HTTP endpoint or credential. Both clients still call the API. See the local model setup below. |
+| `MultiProvider` | The planner tries local first, then Foundry and Bedrock; the writer prefers Foundry. Local allows `Confidential`, while cloud routes admit only `Public` in this example. Set both Foundry credentials and the AWS SDK identity before starting the API. |
+
+In the multi-provider profile, a high-classification turn prevents lower-ceiling routes from receiving later turns in that conversation. A known undelivered HTTP attempt can allow fallback; an uncertain result never triggers another provider call. No profile implies vendor-native tools, streaming or fine-tuning support.
+
+### Windows ML on-device setup
+
+On Windows build 18362 or later with an x64 or Arm64 process, provide a trusted, already-downloaded ONNX Runtime GenAI chat model built for CPU execution. The directory on a fixed local drive must contain `genai_config.json`, its model and tokenizer assets, and the model's compatible Jinja chat template saved as `chat_template.jinja`. The template must accept `system`, `user` and `assistant` text messages and an assistant generation prompt. Keep model assets and any linked files local; do not use untrusted models or templates. Use a model with a context of at least 3,072 tokens to support the full configured limits. `local-onnx-chat` is a roster alias, not a model download ID.
+
+```powershell
+$env:Sample__WindowsMl__winml__ModelDirectory = 'C:\Models\REPLACE_WITH_LOCAL_MODEL_DIRECTORY'
+try { dotnet run --project samples\Aegis.Samples.AspNet -- --environment WindowsMl }
+finally { Remove-Item Env:Sample__WindowsMl__winml__ModelDirectory }
+```
+
+The adapter uses the [Windows ML build of ONNX Runtime GenAI](https://learn.microsoft.com/windows/ai/new-windows-ml/run-genai-onnx-models) (`Microsoft.ML.OnnxRuntimeGenAI.WinML`), a preview API. It uses CPU only; it does not install execution providers, download models or delegate to another service. The first request loads the packaged runtime and the model; subsequent requests reuse them. One generation may run at a time per provider; the adapter rejects over-budget inputs rather than silently truncating them, limits the encoded prompt to 2,048 tokens and caps generation at the configured `MaxOutputTokens`. Cancellation and the deadline are checked between native calls, not inside them. Native runtime errors are reported as uncertain without retrying another provider. `Confidential` is a sample routing ceiling, not a guarantee of application or operating-system data protection. Automated tests use a fake generator and check native configuration parsing; they do not load a model or verify hardware performance.

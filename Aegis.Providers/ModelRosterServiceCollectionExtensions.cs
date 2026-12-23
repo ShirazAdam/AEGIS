@@ -21,13 +21,29 @@ public static class ModelRosterServiceCollectionExtensions
     /// the capability router over the roster's operator-supplied facts and the role router/executor.
     /// Configuration errors, including unresolved credentials, fail at registration.
     /// </summary>
-    public static ModelRoster AddAegisModelRoster(this IServiceCollection services, IConfiguration configuration)
+    public static ModelRoster AddAegisModelRoster(this IServiceCollection services, IConfiguration configuration) =>
+        services.AddAegisModelRoster(configuration, null);
+
+    public static ModelRoster AddAegisModelRoster(this IServiceCollection services, IConfiguration configuration,
+        Func<ModelRosterProvider, Func<IServiceProvider, IExecutionProvider>>? windowsMlFactory)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(configuration);
         var roster = ModelRoster.FromConfiguration(configuration);
         foreach (var provider in roster.Providers)
         {
+            if (provider.Kind == ModelProviderKind.WindowsMl)
+            {
+                if (windowsMlFactory is null)
+                {
+                    throw new ModelRosterValidationException(
+                        $"Windows ML provider '{provider.Id}' requires explicit host registration.");
+                }
+
+                services.AddSingleton(windowsMlFactory(provider));
+                continue;
+            }
+
             if (provider.Kind == ModelProviderKind.Bedrock)
             {
                 services.AddKeyedSingleton<IAmazonBedrockRuntime>(provider.Id, (_, _) =>
@@ -93,7 +109,7 @@ public static class ModelRosterServiceCollectionExtensions
         HttpClient httpClient) =>
         provider.Kind switch
         {
-            ModelProviderKind.Local or ModelProviderKind.Foundry => new OpenAiCompatibleProvider(
+            ModelProviderKind.Local or ModelProviderKind.Foundry or ModelProviderKind.OpenAiCompatible => new OpenAiCompatibleProvider(
                 httpClient,
                 Options.Create(new OpenAiCompatibleProviderOptions
                 {

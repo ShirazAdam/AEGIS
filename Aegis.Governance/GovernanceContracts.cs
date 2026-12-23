@@ -730,6 +730,7 @@ public static class GovernanceActions
     public const string InvokeTool = "tool.invoke";
     public const string AccessData = "data.access";
     public const string DiscoverData = "data.discover";
+    public const string ManageDataDiscovery = "data.discovery.manage";
     public const string GenerateDataContext = "data.context.generate";
     public const string ReadDataField = "data.field.read";
     public const string InvokeAgent = "agent.invoke";

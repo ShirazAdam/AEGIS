@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <UserSecretsId>Aegis-Samples-AspNet</UserSecretsId>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\Aegis.Providers\Aegis.Providers.csproj" />
+    <ProjectReference Include="..\..\Aegis.Providers.WindowsMl\Aegis.Providers.WindowsMl.csproj" />
+    <ProjectReference Include="..\Aegis.Samples.Contracts\Aegis.Samples.Contracts.csproj" />
+  </ItemGroup>
+</Project>

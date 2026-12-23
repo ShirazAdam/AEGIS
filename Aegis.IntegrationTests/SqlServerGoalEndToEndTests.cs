@@ -41,7 +41,7 @@ using Orleans.Storage;
 namespace Aegis.IntegrationTests;
 
 [Collection(SqlServerExecutionGraphCollection.Name)]
-public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
+public sealed partial class SqlServerGoalEndToEndTests : IAsyncLifetime
 {
     private const string Subject = "goal-owner";
     private const string OtherSubject = "other-goal-owner";
@@ -53,11 +53,12 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
     private const string Provider = "openai-compatible";
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(30);
     private readonly string _connectionString = GetDisposableConnectionString();
-    private readonly Guid _tenant = Guid.NewGuid();
+    // A silo helper process receives the parent test's tenant, cluster and keys so that both silos share one cluster.
+    private readonly Guid _tenant = GoalSiloHelperEnvironment.Value("TENANT") is { } tenant ? Guid.Parse(tenant) : Guid.NewGuid();
     private readonly Guid _otherTenant = Guid.NewGuid();
-    private readonly string _serviceId = $"goal-e2e-{Guid.NewGuid():N}";
-    private readonly string _scopeKey = NewKey();
-    private static readonly string OldResponseKey = NewKey();
+    private readonly string _serviceId = GoalSiloHelperEnvironment.Value("SERVICE") ?? $"goal-e2e-{Guid.NewGuid():N}";
+    private readonly string _scopeKey = GoalSiloHelperEnvironment.Value("SCOPE_KEY") ?? NewKey();
+    private static readonly string OldResponseKey = GoalSiloHelperEnvironment.Value("RESPONSE_KEY") ?? NewKey();
     private static readonly string NewResponseKey = NewKey();
     private readonly SigningCredentials _credentials = new(
         new SymmetricSecurityKey(RandomNumberGenerator.GetBytes(32)), SecurityAlgorithms.HmacSha256);
@@ -678,9 +679,9 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
 
     private SqlServerGoalWorkStore Store => new(_connectionString);
 
-    private GoalHost CreateHost(ModelTransport transport, bool rotate = false, IExecutionProvider? provider = null,
+    private GoalHost CreateHost(HttpMessageHandler transport, bool rotate = false, IExecutionProvider? provider = null,
         bool providerOperations = false, string? responseKeyId = null, bool outboxOperators = false,
-        bool monitoring = false)
+        bool monitoring = false, Action<IServiceCollection>? services = null)
     {
         var values = new Dictionary<string, string?>
         {
@@ -753,7 +754,7 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
             }
         }
 
-        return new GoalHost(values, _credentials.Key, transport, provider);
+        return new GoalHost(values, _credentials.Key, transport, provider, services);
     }
 
     private HttpClient CreateClient(GoalHost host, Guid tenant, string subject)
@@ -832,9 +833,9 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
         return status;
     }
 
-    private async Task<GoalWorkItem> WaitForStatusAsync(Guid execution, GoalWorkStatus status)
+    private async Task<GoalWorkItem> WaitForStatusAsync(Guid execution, GoalWorkStatus status, TimeSpan? deadline = null)
     {
-        using var timeout = new CancellationTokenSource(Deadline);
+        using var timeout = new CancellationTokenSource(deadline ?? Deadline);
         while (true)
         {
             var work = await GetWorkAsync(execution);
@@ -938,8 +939,8 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
     }
 
     private sealed class GoalHost(
-        Dictionary<string, string?> settings, SecurityKey signingKey, ModelTransport transport,
-        IExecutionProvider? provider) : WebApplicationFactory<Program>
+        Dictionary<string, string?> settings, SecurityKey signingKey, HttpMessageHandler transport,
+        IExecutionProvider? provider, Action<IServiceCollection>? configureServices = null) : WebApplicationFactory<Program>
     {
         protected override IHost CreateHost(IHostBuilder builder)
         {
@@ -980,6 +981,7 @@ public sealed class SqlServerGoalEndToEndTests : IAsyncLifetime
                 }
                 services.AddSingleton<GoalTextMetricsTool>();
                 services.AddSingleton<GoalWorkDispatcher>();
+                configureServices?.Invoke(services);
             });
         }
     }

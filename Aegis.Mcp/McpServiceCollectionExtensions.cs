@@ -1,5 +1,6 @@
 using Aegis.Agents;
 using Aegis.Audit;
+using Aegis.ExecutionGraph;
 using Aegis.Governance;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -26,7 +27,8 @@ public static class McpServiceCollectionExtensions
             provider.GetRequiredService<IMcpServerAuthorisation>(),
             provider.GetRequiredService<IToolAuthorisation>(),
             provider.GetRequiredService<IGovernedOperationExecutor>(),
-            provider.GetRequiredService<IAuditEventStore>()));
+            provider.GetRequiredService<IAuditEventStore>(),
+            provider.GetService<IExecutionGraph>()));
         return services;
     }
 }
