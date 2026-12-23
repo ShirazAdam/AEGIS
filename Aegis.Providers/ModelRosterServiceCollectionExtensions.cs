@@ -155,7 +155,9 @@ public static class ModelRosterServiceCollectionExtensions
                 ModelIds = provider.ModelIds.ToArray(),
                 TimeoutSeconds = provider.TimeoutSeconds,
                 TokenScope = provider.TokenScope,
-                StoreCompletionsForRecovery = lookup
+                StoreCompletionsForRecovery = lookup,
+                MaxOutputTokens = provider.MaxOutputTokens,
+                MaxOutputTokensParameter = provider.MaxOutputTokensParameter ?? OpenAiCompatibleProvider.MaxCompletionTokensParameter
             }),
             tokenCredential);
         return lookup

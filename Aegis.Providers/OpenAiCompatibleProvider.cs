@@ -51,6 +51,12 @@ public sealed class OpenAiCompatibleProviderOptions
     /// Requires an OpenAI v1 <c>.../v1/chat/completions</c> endpoint without <see cref="ApiVersion"/>.
     /// </summary>
     public bool StoreCompletionsForRecovery { get; set; }
+
+    /// <summary>Optional output token limit; null sends no limit (the provider's default applies).</summary>
+    public int? MaxOutputTokens { get; set; }
+
+    /// <summary>Request field carrying <see cref="MaxOutputTokens"/>: <c>max_completion_tokens</c> or <c>max_tokens</c>.</summary>
+    public string MaxOutputTokensParameter { get; set; } = OpenAiCompatibleProvider.MaxCompletionTokensParameter;
 }
 
 public sealed class OpenAiCompatibleProvider : IExecutionProvider
@@ -74,6 +80,8 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
     private readonly TokenRequestContext _tokenRequest;
     private readonly SemaphoreSlim _tokenGate = new(1, 1);
     private readonly bool _storeCompletionsForRecovery;
+    private readonly int? _maxOutputTokens;
+    private readonly string _maxOutputTokensParameter;
     private AccessToken? _cachedToken;
 
     [ActivatorUtilitiesConstructor]
@@ -163,8 +171,28 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
         }
 
         _storeCompletionsForRecovery = value.StoreCompletionsForRecovery;
+        if (value.MaxOutputTokens is not null && value.MaxOutputTokens is not >= 1 or > MaximumOutputTokens ||
+            !IsSupportedMaxOutputTokensParameter(value.MaxOutputTokensParameter))
+        {
+            throw new InvalidOperationException("The OpenAI-compatible output token limit configuration is invalid.");
+        }
+
+        _maxOutputTokens = value.MaxOutputTokens;
+        _maxOutputTokensParameter = value.MaxOutputTokensParameter;
         _httpClient.Timeout = TimeSpan.FromSeconds(value.TimeoutSeconds);
     }
+
+    /// <summary>Upper bound accepted for <see cref="OpenAiCompatibleProviderOptions.MaxOutputTokens"/>.</summary>
+    public const int MaximumOutputTokens = 128_000;
+
+    /// <summary>OpenAI's current Chat Completions output limit field (required by reasoning models).</summary>
+    public const string MaxCompletionTokensParameter = "max_completion_tokens";
+
+    /// <summary>The older field still used by many OpenAI-compatible servers.</summary>
+    public const string MaxTokensParameter = "max_tokens";
+
+    public static bool IsSupportedMaxOutputTokensParameter(string? parameter) =>
+        parameter is MaxCompletionTokensParameter or MaxTokensParameter;
 
     /// <summary>Metadata key carrying the SHA-256 digest of tenant, execution and operation.</summary>
     public const string OperationMetadataKey = "aegis_operation";
@@ -256,6 +284,11 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
             ["model"] = request.ModelId,
             ["messages"] = messages
         };
+        if (_maxOutputTokens is { } maxOutputTokens)
+        {
+            payload[_maxOutputTokensParameter] = maxOutputTokens;
+        }
+
         if (_storeCompletionsForRecovery)
         {
             payload["store"] = true;

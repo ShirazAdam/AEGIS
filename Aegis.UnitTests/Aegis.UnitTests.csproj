@@ -35,6 +35,7 @@
     <ProjectReference Include="..\Aegis.Observability\Aegis.Observability.csproj" />
     <ProjectReference Include="..\Aegis.Persistence\Aegis.Persistence.csproj" />
     <ProjectReference Include="..\Aegis.Security\Aegis.Security.csproj" />
+    <ProjectReference Include="..\tools\Aegis.LiveValidation\Aegis.LiveValidation.csproj" />
   </ItemGroup>
 
 </Project>

@@ -73,6 +73,8 @@ Every kind honours each model's `MaximumDataClassification` ceiling and the shar
 
 Recovery lookup (API 1.0.22): only `OpenAiCompatible` or `Foundry` entries on an OpenAI v1 Chat Completions endpoint (path ending `/v1/chat/completions`, no `ApiVersion`) can opt in with `RecoveryLookup: StoredCompletions` and a non-secret `RecoveryNamespace`. This sends `store: true`, so the provider retains prompts and outputs for its own retention period; none of the sample profiles enable it. `Anthropic`, `Bedrock`, `Local`, `WindowsMl` and classic Azure `api-version` deployments have no scoped lookup and stay operator-resolved. See the [handover](../docs/AEGIS-HANDOVER.md#provider-recovery-lookups-api-1022).
 
+To check a provider against its live endpoint before using a profile, run the opt-in [live validation harness](../tools/Aegis.LiveValidation/README.md) with credentials in environment variables or user secrets; it sends one small request per configured provider and reports only outcome, latency and model ID.
+
 ### Remote MCP sample
 
 [`mcp/microsoft-learn.appsettings.json`](mcp/microsoft-learn.appsettings.json) is an opt-in `Aegis:Mcp` section for the main API (not the samples host) that registers the public Microsoft Learn MCP server and grants its three read-only tools to `learn-research-agent` only. It is not loaded automatically, contains no credentials and refuses calls until its pinned schemas are refreshed from a live `tools/list`. See the [README](../README.md#recommended-server-microsoft-learn-api-1023).

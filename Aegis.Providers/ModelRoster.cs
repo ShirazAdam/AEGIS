@@ -53,6 +53,7 @@ public sealed class ModelRosterProviderOptions
     public string? ApiVersion { get; set; }
     public string? Region { get; set; }
     public int? MaxOutputTokens { get; set; }
+    public string? MaxOutputTokensParameter { get; set; }
     public int? TimeoutSeconds { get; set; }
     public string? TokenScope { get; set; }
     public string? ManagedIdentityClientId { get; set; }
@@ -111,7 +112,8 @@ public sealed record ModelRosterProvider(
     string? TokenScope = null,
     string? ManagedIdentityClientId = null,
     ProviderRecoveryLookup RecoveryLookup = ProviderRecoveryLookup.None,
-    string? RecoveryNamespace = null);
+    string? RecoveryNamespace = null,
+    string? MaxOutputTokensParameter = null);
 
 public sealed record ModelRosterModel(
     string ProviderId,
@@ -331,9 +333,25 @@ public sealed class ModelRoster
             }
             else
             {
-                if (provider.Region is not null || provider.MaxOutputTokens is not null)
+                if (provider.Region is not null)
                 {
-                    throw Invalid($"Provider '{providerId}' does not accept Region or MaxOutputTokens.");
+                    throw Invalid($"Provider '{providerId}' does not accept Region.");
+                }
+
+                if (provider.MaxOutputTokens is not null &&
+                    provider.MaxOutputTokens is not >= 1 or > OpenAiCompatibleProvider.MaximumOutputTokens)
+                {
+                    throw Invalid($"Provider '{providerId}' MaxOutputTokens must be between 1 and " +
+                                  $"{OpenAiCompatibleProvider.MaximumOutputTokens}.");
+                }
+
+                if (provider.MaxOutputTokensParameter is not null &&
+                    (provider.MaxOutputTokens is null ||
+                     !OpenAiCompatibleProvider.IsSupportedMaxOutputTokensParameter(provider.MaxOutputTokensParameter)))
+                {
+                    throw Invalid($"Provider '{providerId}' MaxOutputTokensParameter must be " +
+                                  $"'{OpenAiCompatibleProvider.MaxCompletionTokensParameter}' or " +
+                                  $"'{OpenAiCompatibleProvider.MaxTokensParameter}' and requires MaxOutputTokens.");
                 }
 
                 authMode = ParseEnum<ModelProviderAuthMode>(provider.AuthMode, $"provider '{providerId}' AuthMode");
@@ -388,6 +406,12 @@ public sealed class ModelRoster
                 {
                     throw Invalid($"Provider '{providerId}' has an invalid ApiVersion.");
                 }
+            }
+
+            if (provider.MaxOutputTokensParameter is not null &&
+                kind is not (ModelProviderKind.Local or ModelProviderKind.Foundry or ModelProviderKind.OpenAiCompatible))
+            {
+                throw Invalid($"Provider '{providerId}' MaxOutputTokensParameter applies only to OpenAI-compatible kinds.");
             }
 
             var recoveryLookup = provider.RecoveryLookup is null
@@ -454,7 +478,11 @@ public sealed class ModelRoster
                 tokenScope,
                 provider.ManagedIdentityClientId,
                 recoveryLookup,
-                recoveryNamespace));
+                recoveryNamespace,
+                provider.MaxOutputTokens is null
+                    ? null
+                    : provider.MaxOutputTokensParameter ?? (kind is ModelProviderKind.Local or ModelProviderKind.Foundry
+                        or ModelProviderKind.OpenAiCompatible ? OpenAiCompatibleProvider.MaxCompletionTokensParameter : null)));
         }
 
         if (models.Count > MaximumModels)
