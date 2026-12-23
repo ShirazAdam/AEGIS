@@ -133,6 +133,18 @@ public static class ModelRosterServiceCollectionExtensions
                     TokenScope = provider.TokenScope
                 }),
                 tokenCredential),
+            ModelProviderKind.Anthropic => new AnthropicProvider(
+                httpClient,
+                Options.Create(new AnthropicProviderOptions
+                {
+                    ProviderId = provider.Id,
+                    BaseUrl = provider.Endpoint!.AbsoluteUri,
+                    ApiKey = credential!,
+                    ApiVersion = provider.ApiVersion ?? AnthropicProvider.DefaultApiVersion,
+                    MaxOutputTokens = provider.MaxOutputTokens!.Value,
+                    ModelIds = provider.ModelIds.ToArray(),
+                    TimeoutSeconds = provider.TimeoutSeconds
+                })),
             _ => throw new ModelRosterValidationException($"Provider kind '{provider.Kind}' has no adapter.")
         };
 }

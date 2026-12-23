@@ -25,7 +25,10 @@ public enum ModelProviderKind
     OpenAiCompatible,
 
     /// <summary>A host-registered, in-process Windows ML text model.</summary>
-    WindowsMl
+    WindowsMl,
+
+    /// <summary>The native Anthropic Claude Messages API over HTTPS.</summary>
+    Anthropic
 }
 
 public sealed class ModelRosterOptions
@@ -287,6 +290,31 @@ public sealed class ModelRoster
                     throw Invalid($"Windows ML provider '{providerId}' requires one model and MaxOutputTokens between 1 and 1024.");
                 }
             }
+            else if (kind == ModelProviderKind.Anthropic)
+            {
+                if (provider.AuthMode is not null || provider.Region is not null)
+                {
+                    throw Invalid($"Anthropic provider '{providerId}' sends its credential as x-api-key and does not accept AuthMode or Region.");
+                }
+
+                _ = AnthropicProvider.MessagesEndpoint(provider.Endpoint) ?? throw Invalid(
+                    $"Anthropic provider '{providerId}' Endpoint must be an HTTPS API base URL (for example " +
+                    "https://api.anthropic.com) without user information, query, fragment or a /v1 path.");
+                credentialReference = CredentialReference(provider.CredentialReference, providerId);
+                if (provider.ApiVersion is not null && !AnthropicProvider.IsValidApiVersion(provider.ApiVersion))
+                {
+                    throw Invalid($"Anthropic provider '{providerId}' ApiVersion must be a dated anthropic-version such as " +
+                                  $"{AnthropicProvider.DefaultApiVersion}.");
+                }
+
+                if (provider.MaxOutputTokens is not >= 1 or > AnthropicProvider.MaximumOutputTokens)
+                {
+                    throw Invalid($"Anthropic provider '{providerId}' MaxOutputTokens must be between 1 and " +
+                                  $"{AnthropicProvider.MaximumOutputTokens}.");
+                }
+
+                endpoint = new Uri(provider.Endpoint!);
+            }
             else
             {
                 if (provider.Region is not null || provider.MaxOutputTokens is not null)
@@ -460,9 +488,9 @@ public sealed class ModelRoster
 
         var modelId = Identifier(model.Id, $"model Id under provider '{providerId}'", 191, allowSlash: true);
         var routeId = $"{providerId}/{modelId}";
-        if (providerKind == ModelProviderKind.WindowsMl && model.SupportsTools is true)
+        if (providerKind is ModelProviderKind.WindowsMl or ModelProviderKind.Anthropic && model.SupportsTools is true)
         {
-            throw Invalid($"Windows ML model '{routeId}' does not support tools.");
+            throw Invalid($"{providerKind} model '{routeId}' does not support tools.");
         }
 
         if (providerKind == ModelProviderKind.Bedrock &&
@@ -532,7 +560,9 @@ public sealed class ModelRoster
                 model.LatencyMilliseconds,
                 model.ContextWindowTokens,
                 model.ReasoningQuality,
-                providerKind is ModelProviderKind.Bedrock or ModelProviderKind.WindowsMl ? false : model.SupportsTools,
+                providerKind is ModelProviderKind.Bedrock or ModelProviderKind.WindowsMl or ModelProviderKind.Anthropic
+                    ? false
+                    : model.SupportsTools,
                 model.CodeGenerationQuality,
                 model.EvidenceSource,
                 model.EvidenceObservedAt);

@@ -392,7 +392,7 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
     /// Only name-resolution failures and refused/unreachable connections are treated as definitely not sent.
     /// Every other transport failure (timeouts, resets, TLS or proxy errors, truncated responses) is uncertain.
     /// </summary>
-    private static bool IsDefinitelyNotSent(HttpRequestException exception) =>
+    internal static bool IsDefinitelyNotSent(HttpRequestException exception) =>
         exception.HttpRequestError == HttpRequestError.NameResolutionError ||
         (exception.HttpRequestError == HttpRequestError.ConnectionError &&
          exception.InnerException is SocketException
