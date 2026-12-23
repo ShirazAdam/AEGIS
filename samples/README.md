@@ -43,20 +43,43 @@ Alternatively use `dotnet user-secrets set 'SampleSecrets:OpenAI' '<key>' --proj
 
 | Profile | Support and operator inputs |
 |---|---|
-| `Foundry` | OpenAI-compatible Foundry v1 Chat Completions on `https://<resource>.services.ai.azure.com/openai/v1/`; API key via `SampleSecrets:Foundry`. Use a deployment that supports Chat Completions and its deployment name. |
-| `AzureOpenAI` | OpenAI-compatible Azure OpenAI v1 Chat Completions on `https://<resource>.openai.azure.com/openai/v1/`; API key via `SampleSecrets:AzureOpenAI`. Use the deployment name. Microsoft Entra ID is supported by the service but automatic token acquisition and refresh are not implemented by this adapter. |
+| `Foundry` | OpenAI-compatible Foundry v1 Chat Completions on `https://<resource>.services.ai.azure.com/openai/v1/`, using Microsoft Entra ID (`AuthMode: EntraId`, scope `https://ai.azure.com/.default`). Sign in with `az login` (or use a workload or managed identity) with a data-plane role on the resource; no key is stored. To use an API key instead, set `AuthMode: ApiKeyHeader` and `CredentialReference: SampleSecrets:Foundry`. Use a deployment that supports Chat Completions and its deployment name. |
+| `AzureOpenAI` | OpenAI-compatible Azure OpenAI v1 Chat Completions on `https://<resource>.openai.azure.com/openai/v1/`, using Microsoft Entra ID as above. Set `ManagedIdentityClientId` to use a specific user-assigned managed identity instead of `DefaultAzureCredential`. For a classic `/openai/deployments/<deployment>/chat/completions` endpoint with `ApiVersion`, the scope becomes `https://cognitiveservices.azure.com/.default`. The API key alternative uses `ApiKeyHeader` with `SampleSecrets:AzureOpenAI`. Use the deployment name. |
 | `Bedrock` | Native, non-streaming Converse using the AWS SDK's default credential chain. Select an authorised AWS profile or workload role, the region, a Converse-capable model ID or inference profile ID, and `MaxOutputTokens`. The role needs `bedrock:InvokeModel` on the selected resources, including relevant destinations for cross-region profiles. The profile does not store AWS keys. |
 | `OpenAI` | OpenAI Chat Completions at `https://api.openai.com/v1/`, with a Bearer key via `SampleSecrets:OpenAI`. The Responses API is not demonstrated. |
-| `Claude` | [Anthropic's OpenAI compatibility layer](https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk), using a workspace-scoped Developer API key via `SampleSecrets:Anthropic`. Native Anthropic Messages and keys requiring a separate workspace header are not supported here. Alternatively deploy an eligible Claude model on Bedrock or a Foundry endpoint that exposes Chat Completions. |
+| `Claude` | Native [Anthropic Messages API](https://platform.claude.com/docs/en/api/messages) (`Kind: Anthropic`, API 1.0.21): `POST https://api.anthropic.com/v1/messages` with the key from `SampleSecrets:Anthropic` in `x-api-key`, `anthropic-version` from `ApiVersion` (default `2023-06-01`; `2026-10-21` is also accepted where the deployment supports it) and the required `MaxOutputTokens` as `max_tokens`. Non-streaming text only; no tools, thinking, prompt caching or workspace header. A credential that can act on several workspaces is not supported. The [OpenAI compatibility layer](https://platform.claude.com/docs/en/cli-sdks-libraries/libraries/openai-sdk) remains an alternative: `Kind: OpenAiCompatible`, `AuthMode: Bearer`, `Endpoint: https://api.anthropic.com/v1/chat/completions`, no `MaxOutputTokens`. Claude is also available through Bedrock or a Foundry Chat Completions endpoint. |
 | `DeepSeek` | OpenAI-compatible Chat Completions at `https://api.deepseek.com`, Bearer key via `SampleSecrets:DeepSeek`. |
 | `Mistral` | Chat Completions via the compatible request format, Bearer key via `SampleSecrets:Mistral`. |
 | `Gemini` | Gemini's OpenAI-compatible Chat Completions endpoint, Bearer key via `SampleSecrets:Gemini`. The native Gemini API is not used. |
 | `Local` | OpenAI-compatible loopback HTTP. Ollama commonly uses `http://127.0.0.1:11434/v1/chat/completions`; for LM Studio, use the actual loopback address and port reported by its server. Supply the loaded model ID. |
 | `FoundryLocal` | OpenAI-compatible loopback HTTP. Load a model, then run `foundry server status` (`foundry service status` on earlier CLI versions) or use the Foundry Local SDK to obtain the dynamic endpoint. Replace `http://localhost:1` with the reported address, ensuring `/v1/chat/completions` appears exactly once, and use the loaded model's exposed ID. No credential is needed. |
 | `WindowsMl` | Native, in-process Windows ML inference via ONNX Runtime GenAI, with no HTTP endpoint or credential. Both clients still call the API. See the local model setup below. |
-| `MultiProvider` | The planner tries local first, then Foundry and Bedrock; the writer prefers Foundry. Local allows `Confidential`, while cloud routes admit only `Public` in this example. Set both Foundry credentials and the AWS SDK identity before starting the API. |
+| `MultiProvider` | The planner tries local first, then Foundry and Bedrock; the writer prefers Foundry. Local allows `Confidential`, while cloud routes admit only `Public` in this example. This profile keeps the Foundry API-key alternative, so set its credential and the AWS SDK identity before starting the API. |
 
 In the multi-provider profile, a high-classification turn prevents lower-ceiling routes from receiving later turns in that conversation. A known undelivered HTTP attempt can allow fallback; an uncertain result never triggers another provider call. No profile implies vendor-native tools, streaming or fine-tuning support.
+
+### Provider support matrix
+
+| Roster kind | Wire protocol | Authentication | Not delivered (fallback/retry permitted) | Uncertain (no fallback) |
+|---|---|---|---|---|
+| `Local` | OpenAI-compatible Chat Completions, loopback HTTP | None, `Bearer` or `ApiKeyHeader` | Refused/unresolvable connection; 401/403 | Timeouts, resets, other HTTP errors |
+| `Foundry` | OpenAI-compatible Chat Completions, Azure AI HTTPS hosts | `EntraId` (recommended), `ApiKeyHeader` or `Bearer` | As above, plus failure to obtain an Entra ID token | As above |
+| `OpenAiCompatible` | OpenAI-compatible Chat Completions, HTTPS | `Bearer` or `ApiKeyHeader` | As above | As above |
+| `Anthropic` | Native Anthropic Messages, HTTPS | `x-api-key` from `CredentialReference` | Refused/unresolvable connection; 401/403 | Timeouts, resets, 429, 529, 5xx and other HTTP errors; unknown stop reasons |
+| `Bedrock` | Native Converse (AWS SDK) | AWS SDK credential chain | None | Every SDK failure |
+| `WindowsMl` | In-process ONNX Runtime GenAI | None | None | Native runtime errors |
+
+Every kind honours each model's `MaximumDataClassification` ceiling and the shared-history allowance. No kind enables streaming or tools.
+
+Recovery lookup (API 1.0.22): only `OpenAiCompatible` or `Foundry` entries on an OpenAI v1 Chat Completions endpoint (path ending `/v1/chat/completions`, no `ApiVersion`) can opt in with `RecoveryLookup: StoredCompletions` and a non-secret `RecoveryNamespace`. This sends `store: true`, so the provider retains prompts and outputs for its own retention period; none of the sample profiles enable it. `Anthropic`, `Bedrock`, `Local`, `WindowsMl` and classic Azure `api-version` deployments have no scoped lookup and stay operator-resolved. See the [handover](../docs/AEGIS-HANDOVER.md#provider-recovery-lookups-api-1022).
+
+To check a provider against its live endpoint before using a profile, run the opt-in [live validation harness](../tools/Aegis.LiveValidation/README.md) with credentials in environment variables or user secrets; it sends one small request per configured provider and reports only outcome, latency and model ID.
+
+The sample profiles are for local runs. For deployment templates (Windows Server, Azure VM, AKS Windows, App Service, ACI), which keep secrets in Key Vault and the goal worker disabled, see [`deploy/`](../deploy/README.md).
+
+### Remote MCP sample
+
+[`mcp/microsoft-learn.appsettings.json`](mcp/microsoft-learn.appsettings.json) is an opt-in `Aegis:Mcp` section for the main API (not the samples host) that registers the public Microsoft Learn MCP server and grants its three read-only tools to `learn-research-agent` only. It is not loaded automatically, contains no credentials and refuses calls until its pinned schemas are refreshed from a live `tools/list`. See the [README](../README.md#recommended-server-microsoft-learn-api-1023).
 
 ### Windows ML on-device setup
 

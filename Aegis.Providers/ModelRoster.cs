@@ -15,7 +15,7 @@ public enum ModelProviderKind
     /// <summary>An OpenAI-compatible server on loopback (Ollama, Foundry Local, LM Studio and similar).</summary>
     Local,
 
-    /// <summary>A Microsoft Foundry / Azure OpenAI OpenAI-compatible HTTPS endpoint.</summary>
+    /// <summary>A Microsoft Foundry / Azure OpenAI OpenAI-compatible HTTPS endpoint (API key or Entra ID).</summary>
     Foundry,
 
     /// <summary>A text model on Amazon Bedrock Runtime's Converse API.</summary>
@@ -25,7 +25,10 @@ public enum ModelProviderKind
     OpenAiCompatible,
 
     /// <summary>A host-registered, in-process Windows ML text model.</summary>
-    WindowsMl
+    WindowsMl,
+
+    /// <summary>The native Anthropic Claude Messages API over HTTPS.</summary>
+    Anthropic
 }
 
 public sealed class ModelRosterOptions
@@ -50,8 +53,23 @@ public sealed class ModelRosterProviderOptions
     public string? ApiVersion { get; set; }
     public string? Region { get; set; }
     public int? MaxOutputTokens { get; set; }
+    public string? MaxOutputTokensParameter { get; set; }
     public int? TimeoutSeconds { get; set; }
+    public string? TokenScope { get; set; }
+    public string? ManagedIdentityClientId { get; set; }
+    public string? RecoveryLookup { get; set; }
+    public string? RecoveryNamespace { get; set; }
     public List<ModelRosterModelOptions> Models { get; set; } = [];
+}
+
+/// <summary>An opt-in, read-only provider lookup used only to recover an uncertain operation.</summary>
+public enum ProviderRecoveryLookup
+{
+    /// <summary>No lookup: uncertain operations are parked for operator resolution.</summary>
+    None,
+
+    /// <summary>OpenAI v1 stored Chat Completions found by Aegis operation metadata.</summary>
+    StoredCompletions
 }
 
 public sealed class ModelRosterModelOptions
@@ -90,7 +108,12 @@ public sealed record ModelRosterProvider(
     int TimeoutSeconds,
     IReadOnlyList<string> ModelIds,
     string? Region = null,
-    int? MaxOutputTokens = null);
+    int? MaxOutputTokens = null,
+    string? TokenScope = null,
+    string? ManagedIdentityClientId = null,
+    ProviderRecoveryLookup RecoveryLookup = ProviderRecoveryLookup.None,
+    string? RecoveryNamespace = null,
+    string? MaxOutputTokensParameter = null);
 
 public sealed record ModelRosterModel(
     string ProviderId,
@@ -241,6 +264,13 @@ public sealed class ModelRoster
             ModelProviderAuthMode? authMode = null;
             Uri? endpoint = null;
             string? credentialReference = null;
+            string? tokenScope = null;
+            if ((provider.TokenScope is not null || provider.ManagedIdentityClientId is not null) &&
+                !StringComparer.OrdinalIgnoreCase.Equals(provider.AuthMode, nameof(ModelProviderAuthMode.EntraId)))
+            {
+                throw Invalid($"Provider '{providerId}' sets TokenScope or ManagedIdentityClientId without AuthMode EntraId.");
+            }
+
             if (kind == ModelProviderKind.Bedrock)
             {
                 if (provider.Endpoint is not null || provider.AuthMode is not null ||
@@ -276,21 +306,89 @@ public sealed class ModelRoster
                     throw Invalid($"Windows ML provider '{providerId}' requires one model and MaxOutputTokens between 1 and 1024.");
                 }
             }
+            else if (kind == ModelProviderKind.Anthropic)
+            {
+                if (provider.AuthMode is not null || provider.Region is not null)
+                {
+                    throw Invalid($"Anthropic provider '{providerId}' sends its credential as x-api-key and does not accept AuthMode or Region.");
+                }
+
+                _ = AnthropicProvider.MessagesEndpoint(provider.Endpoint) ?? throw Invalid(
+                    $"Anthropic provider '{providerId}' Endpoint must be an HTTPS API base URL (for example " +
+                    "https://api.anthropic.com) without user information, query, fragment or a /v1 path.");
+                credentialReference = CredentialReference(provider.CredentialReference, providerId);
+                if (provider.ApiVersion is not null && !AnthropicProvider.IsValidApiVersion(provider.ApiVersion))
+                {
+                    throw Invalid($"Anthropic provider '{providerId}' ApiVersion must be a dated anthropic-version such as " +
+                                  $"{AnthropicProvider.DefaultApiVersion}.");
+                }
+
+                if (provider.MaxOutputTokens is not >= 1 or > AnthropicProvider.MaximumOutputTokens)
+                {
+                    throw Invalid($"Anthropic provider '{providerId}' MaxOutputTokens must be between 1 and " +
+                                  $"{AnthropicProvider.MaximumOutputTokens}.");
+                }
+
+                endpoint = new Uri(provider.Endpoint!);
+            }
             else
             {
-                if (provider.Region is not null || provider.MaxOutputTokens is not null)
+                if (provider.Region is not null)
                 {
-                    throw Invalid($"Provider '{providerId}' does not accept Region or MaxOutputTokens.");
+                    throw Invalid($"Provider '{providerId}' does not accept Region.");
+                }
+
+                if (provider.MaxOutputTokens is not null &&
+                    provider.MaxOutputTokens is not >= 1 or > OpenAiCompatibleProvider.MaximumOutputTokens)
+                {
+                    throw Invalid($"Provider '{providerId}' MaxOutputTokens must be between 1 and " +
+                                  $"{OpenAiCompatibleProvider.MaximumOutputTokens}.");
+                }
+
+                if (provider.MaxOutputTokensParameter is not null &&
+                    (provider.MaxOutputTokens is null ||
+                     !OpenAiCompatibleProvider.IsSupportedMaxOutputTokensParameter(provider.MaxOutputTokensParameter)))
+                {
+                    throw Invalid($"Provider '{providerId}' MaxOutputTokensParameter must be " +
+                                  $"'{OpenAiCompatibleProvider.MaxCompletionTokensParameter}' or " +
+                                  $"'{OpenAiCompatibleProvider.MaxTokensParameter}' and requires MaxOutputTokens.");
                 }
 
                 authMode = ParseEnum<ModelProviderAuthMode>(provider.AuthMode, $"provider '{providerId}' AuthMode");
                 endpoint = Endpoint(provider.Endpoint, providerId, kind);
                 if (kind != ModelProviderKind.Local && authMode == ModelProviderAuthMode.None)
                 {
-                    throw Invalid($"{kind} provider '{providerId}' requires Bearer or ApiKeyHeader authentication.");
+                    throw Invalid($"{kind} provider '{providerId}' requires Bearer, ApiKeyHeader or EntraId authentication.");
                 }
 
-                if (authMode == ModelProviderAuthMode.None)
+                if (authMode == ModelProviderAuthMode.EntraId)
+                {
+                    if (kind != ModelProviderKind.Foundry)
+                    {
+                        throw Invalid($"Provider '{providerId}' can use EntraId only with Kind Foundry.");
+                    }
+
+                    if (!string.IsNullOrEmpty(provider.CredentialReference))
+                    {
+                        throw Invalid($"Entra ID provider '{providerId}' obtains tokens from Azure.Identity and must not set CredentialReference.");
+                    }
+
+                    if (!AzureAiTokenScopes.IsSupportedEndpoint(endpoint))
+                    {
+                        throw Invalid($"Entra ID provider '{providerId}' must use an HTTPS *.openai.azure.com, " +
+                                      "*.services.ai.azure.com or *.cognitiveservices.azure.com endpoint on the default port.");
+                    }
+
+                    tokenScope = AzureAiTokenScopes.Resolve(endpoint, provider.TokenScope) ?? throw Invalid(
+                        $"Entra ID provider '{providerId}' needs TokenScope '{AzureAiTokenScopes.Foundry}' or " +
+                        $"'{AzureAiTokenScopes.CognitiveServices}' when the endpoint path does not identify one.");
+                    if (provider.ManagedIdentityClientId is not null &&
+                        !Guid.TryParseExact(provider.ManagedIdentityClientId, "D", out _))
+                    {
+                        throw Invalid($"Entra ID provider '{providerId}' ManagedIdentityClientId must be a client ID GUID.");
+                    }
+                }
+                else if (authMode == ModelProviderAuthMode.None)
                 {
                     if (!string.IsNullOrEmpty(provider.CredentialReference))
                     {
@@ -308,6 +406,38 @@ public sealed class ModelRoster
                 {
                     throw Invalid($"Provider '{providerId}' has an invalid ApiVersion.");
                 }
+            }
+
+            if (provider.MaxOutputTokensParameter is not null &&
+                kind is not (ModelProviderKind.Local or ModelProviderKind.Foundry or ModelProviderKind.OpenAiCompatible))
+            {
+                throw Invalid($"Provider '{providerId}' MaxOutputTokensParameter applies only to OpenAI-compatible kinds.");
+            }
+
+            var recoveryLookup = provider.RecoveryLookup is null
+                ? ProviderRecoveryLookup.None
+                : ParseEnum<ProviderRecoveryLookup>(provider.RecoveryLookup, $"provider '{providerId}' RecoveryLookup");
+            string? recoveryNamespace = null;
+            if (recoveryLookup == ProviderRecoveryLookup.None)
+            {
+                if (provider.RecoveryNamespace is not null)
+                {
+                    throw Invalid($"Provider '{providerId}' sets RecoveryNamespace without a RecoveryLookup.");
+                }
+            }
+            else
+            {
+                if (kind is not (ModelProviderKind.OpenAiCompatible or ModelProviderKind.Foundry) ||
+                    endpoint is null || provider.ApiVersion is not null ||
+                    !OpenAiCompatibleProvider.SupportsStoredCompletionLookup(endpoint))
+                {
+                    throw Invalid($"Provider '{providerId}' can use StoredCompletions recovery only as an OpenAiCompatible or " +
+                                  "Foundry provider with an OpenAI v1 '/v1/chat/completions' endpoint and no ApiVersion.");
+                }
+
+                recoveryNamespace = Identifier(provider.RecoveryNamespace,
+                    $"provider '{providerId}' RecoveryNamespace (a non-secret label for the account, project or deployment)",
+                    128, allowSlash: false);
             }
 
             var timeout = provider.TimeoutSeconds ?? 90;
@@ -344,7 +474,15 @@ public sealed class ModelRoster
                 timeout,
                 modelIds.AsReadOnly(),
                 provider.Region,
-                provider.MaxOutputTokens));
+                provider.MaxOutputTokens,
+                tokenScope,
+                provider.ManagedIdentityClientId,
+                recoveryLookup,
+                recoveryNamespace,
+                provider.MaxOutputTokens is null
+                    ? null
+                    : provider.MaxOutputTokensParameter ?? (kind is ModelProviderKind.Local or ModelProviderKind.Foundry
+                        or ModelProviderKind.OpenAiCompatible ? OpenAiCompatibleProvider.MaxCompletionTokensParameter : null)));
         }
 
         if (models.Count > MaximumModels)
@@ -420,9 +558,9 @@ public sealed class ModelRoster
 
         var modelId = Identifier(model.Id, $"model Id under provider '{providerId}'", 191, allowSlash: true);
         var routeId = $"{providerId}/{modelId}";
-        if (providerKind == ModelProviderKind.WindowsMl && model.SupportsTools is true)
+        if (providerKind is ModelProviderKind.WindowsMl or ModelProviderKind.Anthropic && model.SupportsTools is true)
         {
-            throw Invalid($"Windows ML model '{routeId}' does not support tools.");
+            throw Invalid($"{providerKind} model '{routeId}' does not support tools.");
         }
 
         if (providerKind == ModelProviderKind.Bedrock &&
@@ -492,7 +630,9 @@ public sealed class ModelRoster
                 model.LatencyMilliseconds,
                 model.ContextWindowTokens,
                 model.ReasoningQuality,
-                providerKind is ModelProviderKind.Bedrock or ModelProviderKind.WindowsMl ? false : model.SupportsTools,
+                providerKind is ModelProviderKind.Bedrock or ModelProviderKind.WindowsMl or ModelProviderKind.Anthropic
+                    ? false
+                    : model.SupportsTools,
                 model.CodeGenerationQuality,
                 model.EvidenceSource,
                 model.EvidenceObservedAt);

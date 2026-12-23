@@ -25,6 +25,17 @@ public sealed class McpHttpTransport : IMcpTransport, IDisposable
 
     public McpHttpTransport(
         IEnumerable<McpRemoteServerRegistration> registrations,
+        IMcpCredentialResolver credentialResolver,
+        Func<McpRemoteServerRegistration, HttpMessageHandler>? handlerFactory = null)
+        : this(
+            registrations,
+            (credentialResolver ?? throw new ArgumentNullException(nameof(credentialResolver))).Resolve,
+            handlerFactory)
+    {
+    }
+
+    public McpHttpTransport(
+        IEnumerable<McpRemoteServerRegistration> registrations,
         Func<string, string?> resolveCredential,
         Func<McpRemoteServerRegistration, HttpMessageHandler>? handlerFactory = null)
     {

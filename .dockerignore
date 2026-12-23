@@ -1,0 +1,12 @@
+**/bin/
+**/obj/
+**/TestResults/
+**/.vs/
+**/.vscode/
+**/*.user
+**/appsettings.*.local.json
+**/secrets.json
+.git/
+.github/
+docs/
+deploy/

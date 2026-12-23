@@ -1,0 +1,63 @@
+{
+  "Aegis": {
+    "Mcp": {
+      "RemoteServers": [
+        {
+          "ServerId": "microsoft-learn",
+          "Name": "Microsoft Learn",
+          "Description": "Public, read-only Microsoft Learn documentation search, fetch and code sample search.",
+          "Endpoint": "https://learn.microsoft.com/api/mcp",
+          "ProtocolVersion": "2025-11-25",
+          "AuthMode": "None",
+          "TimeoutSeconds": 30,
+          "MaximumResponseBytes": 1048576,
+          "VerifyToolDefinitions": true,
+          "ToolDefinitionsPinnedOn": "2026-12-23",
+          "Tools": [
+            {
+              "ToolId": "microsoft_docs_search",
+              "Name": "Search Microsoft Learn",
+              "Description": "Performs semantic search against Microsoft official technical documentation.",
+              "InputSchema": "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"The search query for retrieval\"}},\"required\":[\"query\"]}"
+            },
+            {
+              "ToolId": "microsoft_docs_fetch",
+              "Name": "Fetch Microsoft Learn page",
+              "Description": "Fetches a Microsoft documentation page and converts it to markdown.",
+              "InputSchema": "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"URL of the documentation page to read\"}},\"required\":[\"url\"]}"
+            },
+            {
+              "ToolId": "microsoft_code_sample_search",
+              "Name": "Search Microsoft code samples",
+              "Description": "Searches official Microsoft and Azure code snippets and examples.",
+              "InputSchema": "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query for Microsoft/Azure code snippets\"},\"language\":{\"type\":\"string\",\"description\":\"Programming language filter\"}},\"required\":[\"query\"]}"
+            }
+          ]
+        }
+      ],
+      "AgentToolGrants": [
+        {
+          "AgentId": "learn-research-agent",
+          "Role": "Sme",
+          "ServerId": "microsoft-learn",
+          "ToolId": "microsoft_docs_search",
+          "FunctionName": "microsoft_docs_search"
+        },
+        {
+          "AgentId": "learn-research-agent",
+          "Role": "Sme",
+          "ServerId": "microsoft-learn",
+          "ToolId": "microsoft_docs_fetch",
+          "FunctionName": "microsoft_docs_fetch"
+        },
+        {
+          "AgentId": "learn-research-agent",
+          "Role": "Sme",
+          "ServerId": "microsoft-learn",
+          "ToolId": "microsoft_code_sample_search",
+          "FunctionName": "microsoft_code_sample_search"
+        }
+      ]
+    }
+  }
+}

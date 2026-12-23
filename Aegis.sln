@@ -61,6 +61,10 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Aegis.Samples.Wpf", "sample
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Aegis.Providers.WindowsMl", "Aegis.Providers.WindowsMl\Aegis.Providers.WindowsMl.csproj", "{A51C5D39-1011-4500-9050-9932D05DEB84}"
 EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "tools", "tools", "{07C2787E-EAC7-C090-1BA3-A61EC2A24D84}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Aegis.LiveValidation", "tools\Aegis.LiveValidation\Aegis.LiveValidation.csproj", "{95FB22AE-34E8-4D17-9E5C-A13252B91A3B}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -407,6 +411,18 @@ Global
 		{A51C5D39-1011-4500-9050-9932D05DEB84}.Release|x64.Build.0 = Release|Any CPU
 		{A51C5D39-1011-4500-9050-9932D05DEB84}.Release|x86.ActiveCfg = Release|Any CPU
 		{A51C5D39-1011-4500-9050-9932D05DEB84}.Release|x86.Build.0 = Release|Any CPU
+		{95FB22AE-34E8-4D17-9E5C-A13252B91A3B}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{95FB22AE-34E8-4D17-9E5C-A13252B91A3B}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{95FB22AE-34E8-4D17-9E5C-A13252B91A3B}.Debug|x64.ActiveCfg = Debug|Any CPU
+		{95FB22AE-34E8-4D17-9E5C-A13252B91A3B}.Debug|x64.Build.0 = Debug|Any CPU
+		{95FB22AE-34E8-4D17-9E5C-A13252B91A3B}.Debug|x86.ActiveCfg = Debug|Any CPU
+		{95FB22AE-34E8-4D17-9E5C-A13252B91A3B}.Debug|x86.Build.0 = Debug|Any CPU
+		{95FB22AE-34E8-4D17-9E5C-A13252B91A3B}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{95FB22AE-34E8-4D17-9E5C-A13252B91A3B}.Release|Any CPU.Build.0 = Release|Any CPU
+		{95FB22AE-34E8-4D17-9E5C-A13252B91A3B}.Release|x64.ActiveCfg = Release|Any CPU
+		{95FB22AE-34E8-4D17-9E5C-A13252B91A3B}.Release|x64.Build.0 = Release|Any CPU
+		{95FB22AE-34E8-4D17-9E5C-A13252B91A3B}.Release|x86.ActiveCfg = Release|Any CPU
+		{95FB22AE-34E8-4D17-9E5C-A13252B91A3B}.Release|x86.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
@@ -417,5 +433,6 @@ Global
 		{5B3831CE-554F-4070-9217-88F27B85256E} = {5D20AA90-6969-D8BD-9DCD-8634F4692FDA}
 		{8EAE12E7-E905-4D8B-8DE6-9DCDFF30A817} = {5D20AA90-6969-D8BD-9DCD-8634F4692FDA}
 		{DD3E2236-FB43-404E-B9FB-998BD7AC0F64} = {5D20AA90-6969-D8BD-9DCD-8634F4692FDA}
+		{95FB22AE-34E8-4D17-9E5C-A13252B91A3B} = {07C2787E-EAC7-C090-1BA3-A61EC2A24D84}
 	EndGlobalSection
 EndGlobal

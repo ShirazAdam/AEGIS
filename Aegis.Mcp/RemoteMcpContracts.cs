@@ -60,7 +60,8 @@ public sealed record McpRemoteServerRegistration
         bool allowPrivateNetwork = false,
         int timeoutSeconds = DefaultTimeoutSeconds,
         int maximumResponseBytes = DefaultMaximumResponseBytes,
-        bool verifyToolDefinitions = false)
+        bool verifyToolDefinitions = false,
+        DateOnly? toolDefinitionsPinnedOn = null)
     {
         Descriptor = descriptor ?? throw new ArgumentNullException(nameof(descriptor));
         Endpoint = McpEndpointPolicy.ValidateEndpoint(endpoint, allowPrivateNetwork);
@@ -139,6 +140,7 @@ public sealed record McpRemoteServerRegistration
         Timeout = TimeSpan.FromSeconds(timeoutSeconds);
         MaximumResponseBytes = maximumResponseBytes;
         VerifyToolDefinitions = verifyToolDefinitions;
+        ToolDefinitionsPinnedOn = toolDefinitionsPinnedOn;
         Tools = bindings;
     }
 
@@ -159,6 +161,12 @@ public sealed record McpRemoteServerRegistration
     /// The advertised list is only compared, never imported.
     /// </summary>
     public bool VerifyToolDefinitions { get; }
+
+    /// <summary>
+    /// Optional operator record of when the pinned tool definitions were last confirmed against the server's
+    /// documentation or advertised list. Informational only; it never relaxes drift checks.
+    /// </summary>
+    public DateOnly? ToolDefinitionsPinnedOn { get; }
 
     public IReadOnlyDictionary<string, McpRemoteToolBinding> Tools { get; }
 

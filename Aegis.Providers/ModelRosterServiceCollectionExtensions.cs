@@ -70,10 +70,19 @@ public static class ModelRosterServiceCollectionExtensions
             var credential = ResolveCredential(provider, configuration);
             services.AddHttpClient(HttpClientName(provider.Id))
                 .ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false });
+            if (provider.AuthMode == ModelProviderAuthMode.EntraId)
+            {
+                services.TryAddSingleton<IAzureTokenCredentialFactory, AzureIdentityTokenCredentialFactory>();
+            }
+
             services.AddSingleton<IExecutionProvider>(serviceProvider => CreateAdapter(
                 provider,
                 credential,
-                serviceProvider.GetRequiredService<IHttpClientFactory>().CreateClient(HttpClientName(provider.Id))));
+                serviceProvider.GetRequiredService<IHttpClientFactory>().CreateClient(HttpClientName(provider.Id)),
+                provider.AuthMode == ModelProviderAuthMode.EntraId
+                    ? serviceProvider.GetRequiredService<IAzureTokenCredentialFactory>()
+                        .Create(provider.Id, provider.ManagedIdentityClientId)
+                    : null));
         }
 
         services.AddSingleton(roster);
@@ -87,7 +96,7 @@ public static class ModelRosterServiceCollectionExtensions
 
     private static string? ResolveCredential(ModelRosterProvider provider, IConfiguration configuration)
     {
-        if (provider.AuthMode == ModelProviderAuthMode.None)
+        if (provider.AuthMode is ModelProviderAuthMode.None or ModelProviderAuthMode.EntraId)
         {
             return null;
         }
@@ -106,21 +115,54 @@ public static class ModelRosterServiceCollectionExtensions
     private static IExecutionProvider CreateAdapter(
         ModelRosterProvider provider,
         string? credential,
-        HttpClient httpClient) =>
+        HttpClient httpClient,
+        Azure.Core.TokenCredential? tokenCredential) =>
         provider.Kind switch
         {
-            ModelProviderKind.Local or ModelProviderKind.Foundry or ModelProviderKind.OpenAiCompatible => new OpenAiCompatibleProvider(
+            ModelProviderKind.Local or ModelProviderKind.Foundry or ModelProviderKind.OpenAiCompatible =>
+                OpenAiCompatible(provider, credential, httpClient, tokenCredential),
+            ModelProviderKind.Anthropic => new AnthropicProvider(
                 httpClient,
-                Options.Create(new OpenAiCompatibleProviderOptions
+                Options.Create(new AnthropicProviderOptions
                 {
                     ProviderId = provider.Id,
-                    Endpoint = provider.Endpoint!.AbsoluteUri,
-                    ApiKey = credential ?? string.Empty,
-                    AuthMode = provider.AuthMode!.Value,
-                    ApiVersion = provider.ApiVersion,
+                    BaseUrl = provider.Endpoint!.AbsoluteUri,
+                    ApiKey = credential!,
+                    ApiVersion = provider.ApiVersion ?? AnthropicProvider.DefaultApiVersion,
+                    MaxOutputTokens = provider.MaxOutputTokens!.Value,
                     ModelIds = provider.ModelIds.ToArray(),
                     TimeoutSeconds = provider.TimeoutSeconds
                 })),
             _ => throw new ModelRosterValidationException($"Provider kind '{provider.Kind}' has no adapter.")
         };
+
+    private static IExecutionProvider OpenAiCompatible(
+        ModelRosterProvider provider,
+        string? credential,
+        HttpClient httpClient,
+        Azure.Core.TokenCredential? tokenCredential)
+    {
+        var lookup = provider.RecoveryLookup == ProviderRecoveryLookup.StoredCompletions;
+        var adapter = new OpenAiCompatibleProvider(
+            httpClient,
+            Options.Create(new OpenAiCompatibleProviderOptions
+            {
+                ProviderId = provider.Id,
+                Endpoint = provider.Endpoint!.AbsoluteUri,
+                ApiKey = credential ?? string.Empty,
+                AuthMode = provider.AuthMode!.Value,
+                ApiVersion = provider.ApiVersion,
+                ModelIds = provider.ModelIds.ToArray(),
+                TimeoutSeconds = provider.TimeoutSeconds,
+                TokenScope = provider.TokenScope,
+                StoreCompletionsForRecovery = lookup,
+                MaxOutputTokens = provider.MaxOutputTokens,
+                MaxOutputTokensParameter = provider.MaxOutputTokensParameter ?? OpenAiCompatibleProvider.MaxCompletionTokensParameter
+            }),
+            tokenCredential);
+        return lookup
+            ? new StoredCompletionRecoveryProvider(adapter,
+                StoredCompletionRecoveryProvider.ComposeNamespace(provider, provider.RecoveryNamespace!))
+            : adapter;
+    }
 }

@@ -1,0 +1,32 @@
+# escape=`
+# Self-contained AEGIS API/silo host for platforms that do not accept Windows Server 2025 base images:
+#   App Service Windows containers: WINDOWS_BASE_IMAGE=mcr.microsoft.com/windows/servercore:ltsc2022 (default)
+#   Azure Container Instances:      WINDOWS_BASE_IMAGE=mcr.microsoft.com/windows/servercore:ltsc2019
+# UNVERIFIED: Microsoft does not publish .NET 11 images for ltsc2022 or ltsc2019. Confirm that .NET 11 supports the
+# chosen Windows Server version (dotnet/core release notes, "supported OS") before relying on this image.
+# The build stage uses ltsc2025, so the build host needs Hyper-V isolation (docker build --isolation=hyperv) unless it
+# is itself Windows Server 2025.
+# Build from the repository root:
+#   docker build -f deploy/docker/Dockerfile.windows-selfcontained --build-arg WINDOWS_BASE_IMAGE=<image> -t <registry>/aegis-api:<tag>-sc .
+ARG SDK_IMAGE=mcr.microsoft.com/dotnet/sdk:11.0-windowsservercore-ltsc2025
+ARG WINDOWS_BASE_IMAGE=mcr.microsoft.com/windows/servercore:ltsc2022
+
+FROM ${SDK_IMAGE} AS build
+WORKDIR C:\src
+COPY . .
+RUN dotnet publish Aegis.Api\Aegis.Api.csproj -c Release -r win-x64 --self-contained true -o C:\app --nologo
+
+FROM ${WINDOWS_BASE_IMAGE} AS final
+WORKDIR C:\app
+COPY --from=build C:\app .
+
+ENV ASPNETCORE_HTTP_PORTS=8080 `
+    DOTNET_RUNNING_IN_CONTAINER=true `
+    Aegis__GoalWorker__Enabled=false
+
+# 8080 HTTP API and health; Orleans ports are set per platform through Orleans__Endpoints__* (ACI reserves 20000-30000).
+EXPOSE 8080 11111 11112
+
+USER ContainerUser
+
+ENTRYPOINT ["C:\\app\\Aegis.Api.exe"]
