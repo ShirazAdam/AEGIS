@@ -12,25 +12,25 @@
           "TimeoutSeconds": 30,
           "MaximumResponseBytes": 1048576,
           "VerifyToolDefinitions": true,
-          "ToolDefinitionsPinnedOn": "2026-12-23",
+          "ToolDefinitionsPinnedOn": "2026-12-24",
           "Tools": [
             {
               "ToolId": "microsoft_docs_search",
               "Name": "Search Microsoft Learn",
               "Description": "Performs semantic search against Microsoft official technical documentation.",
-              "InputSchema": "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"The search query for retrieval\"}},\"required\":[\"query\"]}"
+              "InputSchema": "{\"type\":\"object\",\"properties\":{\"query\":{\"description\":\"a query or topic about Microsoft/Azure products, services, platforms, developer tools, frameworks, or APIs\",\"type\":\"string\",\"default\":null}}}"
             },
             {
               "ToolId": "microsoft_docs_fetch",
               "Name": "Fetch Microsoft Learn page",
               "Description": "Fetches a Microsoft documentation page and converts it to markdown.",
-              "InputSchema": "{\"type\":\"object\",\"properties\":{\"url\":{\"type\":\"string\",\"description\":\"URL of the documentation page to read\"}},\"required\":[\"url\"]}"
+              "InputSchema": "{\"type\":\"object\",\"properties\":{\"url\":{\"description\":\"URL of the Microsoft documentation page to read\",\"type\":\"string\"}},\"required\":[\"url\"]}"
             },
             {
               "ToolId": "microsoft_code_sample_search",
               "Name": "Search Microsoft code samples",
               "Description": "Searches official Microsoft and Azure code snippets and examples.",
-              "InputSchema": "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query for Microsoft/Azure code snippets\"},\"language\":{\"type\":\"string\",\"description\":\"Programming language filter\"}},\"required\":[\"query\"]}"
+              "InputSchema": "{\"type\":\"object\",\"properties\":{\"query\":{\"description\":\"a descriptive query, SDK name, method name or code snippet related to Microsoft/Azure products, services, platforms, developer tools, frameworks, APIs or SDKs\",\"type\":\"string\"},\"language\":{\"description\":\"Optional parameter specifying the programming language of code snippets to retrieve. Can significantly improve search quality if provided. Eligible values: csharp javascript typescript python powershell azurecli al sql java kusto cpp go rust ruby php\",\"type\":\"string\",\"default\":null}},\"required\":[\"query\"]}"
             }
           ]
         }
