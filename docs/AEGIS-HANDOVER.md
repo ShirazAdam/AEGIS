@@ -282,6 +282,29 @@ LenovoLegion has a CPU, an NVIDIA GeForce RTX 5090 Laptop GPU, Intel Graphics an
 
 The local harness reported three usable combinations and three failures and exited 1 as expected. The two CPU variants were unloaded after the run. Native GPU/NPU inference remains unverified on this machine. Use a matching model graph and registered EP for Windows ML, or a cached device-specific variant for Foundry Local. Do not infer model compatibility from hardware presence or catalogue visibility alone.
 
+Repeat Foundry Local run (API 1.0.32, 2026-12-24): `foundry cache list -o json` listed exactly four cached variants, none loaded. The harness was run with `AEGIS_LIVE_FOUNDRYLOCAL_ENDPOINT=http://127.0.0.1:58728/v1/chat/completions` and `AEGIS_LIVE_FOUNDRYLOCAL_DEVICE_MODELS` set to those four IDs, without `AEGIS_LIVE_WINML_MODEL_DIRECTORY` and without any EP registration switch. It printed the following output verbatim, with no generated text, and exited 1:
+
+```text
+Windows ML Cpu: registered=CPUExecutionProvider
+Windows ML Gpu: registered=DmlExecutionProvider
+Windows ML Npu: registered=none
+FoundryLocal Phi-4-generic-cpu:2 Cpu: Usable ep=CPUExecutionProvider latencyMs=19184 reason=none
+FoundryLocal Phi-4-generic-cpu:2 Gpu: Unavailable ep=unknown latencyMs=0 reason=FoundryLocalVariantNotAdvertised
+FoundryLocal Phi-4-generic-cpu:2 Npu: Unavailable ep=unknown latencyMs=0 reason=FoundryLocalVariantNotAdvertised
+FoundryLocal Phi-4-reasoning-generic-cpu:1 Cpu: Usable ep=CPUExecutionProvider latencyMs=29007 reason=none
+FoundryLocal Phi-4-reasoning-generic-cpu:1 Gpu: Unavailable ep=unknown latencyMs=0 reason=FoundryLocalVariantNotAdvertised
+FoundryLocal Phi-4-reasoning-generic-cpu:1 Npu: Unavailable ep=unknown latencyMs=0 reason=FoundryLocalVariantNotAdvertised
+FoundryLocal phi-4-mini-instruct-openvino-npu:3 Cpu: Unavailable ep=unknown latencyMs=0 reason=FoundryLocalVariantNotAdvertised
+FoundryLocal phi-4-mini-instruct-openvino-npu:3 Gpu: Unavailable ep=unknown latencyMs=0 reason=FoundryLocalVariantNotAdvertised
+FoundryLocal phi-4-mini-instruct-openvino-npu:3 Npu: Failed ep=OpenVINOExecutionProvider latencyMs=6 reason=FoundryLocalLoadHttp500
+FoundryLocal Phi-4-mini-reasoning-openvino-npu:3 Cpu: Unavailable ep=unknown latencyMs=0 reason=FoundryLocalVariantNotAdvertised
+FoundryLocal Phi-4-mini-reasoning-openvino-npu:3 Gpu: Unavailable ep=unknown latencyMs=0 reason=FoundryLocalVariantNotAdvertised
+FoundryLocal Phi-4-mini-reasoning-openvino-npu:3 Npu: Failed ep=OpenVINOExecutionProvider latencyMs=5 reason=FoundryLocalLoadHttp500
+2 usable device/model combination(s), 2 failed.
+```
+
+`Unavailable`/`FoundryLocalVariantNotAdvertised` means that the configured variant is built for a different device, so the harness does not attempt it. A direct `GET /models/load/<id>` for each NPU variant returned HTTP 500 with `Error creating execution provider: [ONNXRuntimeError] : 9 : NOT_IMPLEMENTED : Experimental function OrtEpApi_ReleaseEpContextConfig_SinceV28 is not available in this build`. This shows that the cached OpenVINO NPU plug-in EP requires a newer ONNX Runtime than the one bundled with Foundry Local 0.14.0. It is a runtime incompatibility, not missing hardware. Both CPU variants were then unloaded with `foundry model unload`, and `/models/loaded` returned `[]`. No model or EP was downloaded.
+
 ### Deployment artefacts and failure-testing runbook (API 1.0.25)
 
 [`deploy/`](../deploy/README.md) contains placeholder-only templates for the chosen targets; none has been deployed. Each keeps `Aegis__GoalWorker__Enabled=false`, holds no secret and does not choose an outbox sink.
