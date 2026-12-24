@@ -265,6 +265,46 @@ The full serial suite passed 423 unit, 129 integration, 3 architecture and 21 sa
 | Windows ML | `Completed` in 20,946 ms with cached `Phi-4-generic-cpu:2` (roster alias `local-onnx-chat`). The CPU package had a compatible template embedded in `tokenizer_config.json`; it was staged as `chat_template.jinja` alongside the existing model assets in a temporary directory. The cache was not changed and nothing was downloaded. |
 | Microsoft Entra OIDC | Token-free discovery passed in 279 ms against the public Microsoft accounts tenant-specific v2.0 issuer, with an exact issuer match and non-empty signing keys. The first attempt returned `InvalidOperationException`; an isolated harness run passed without a code change. The `/common/v2.0` metadata uses an issuer template, not an exact issuer match. Token validation was not exercised. |
 
+#### Local device acceleration (API 1.0.31, 2026-12-24)
+
+LenovoLegion has a CPU, an NVIDIA GeForce RTX 5090 Laptop GPU, Intel Graphics and an Intel AI Boost NPU. The start-up inventory did not load models or register providers. The eight-token `--devices` check used only the existing Foundry Local 0.14.0 cache and the matching staged Windows ML model; no model or execution-provider downloads, cloud calls or OIDC requests were made.
+
+| Runtime / cached model | Device and execution provider | Load and inference result |
+| --- | --- | --- |
+| Windows ML / `Phi-4-generic-cpu:2` | CPU / `CPUExecutionProvider` | Usable, 19,045 ms including load. The sample API also reported `Available` before probing, `Usable` after the explicit probe, and `Cpu` on a completed chat reply. |
+| Windows ML / same model | GPU / `DmlExecutionProvider` | Registered; load failed in 1,915 ms. This graph assigns nodes to the CPU, and implicit CPU fallback is disabled for accelerator attempts so Aegis cannot present this as a verified GPU run. |
+| Windows ML | NPU | The hardware is present but there was no NPU EP registered in the validation process. No inference was attempted. |
+| Foundry Local / `Phi-4-generic-cpu:2` | CPU / `CPUExecutionProvider` | Usable, 18,747 ms including load. |
+| Foundry Local / `Phi-4-reasoning-generic-cpu:1` | CPU / `CPUExecutionProvider` | Usable, 27,679 ms including load. |
+| Foundry Local / `phi-4-mini-instruct-openvino-npu:3` | NPU / `OpenVINOExecutionProvider` | Load failed in 5 ms (HTTP 500). The daemon reported `NOT_IMPLEMENTED` for `OrtEpApi_ReleaseEpContextConfig_SinceV28`. |
+| Foundry Local / `Phi-4-mini-reasoning-openvino-npu:3` | NPU / `OpenVINOExecutionProvider` | Load failed in 4 ms with the same runtime/EP incompatibility. |
+| Foundry Local | GPU | No GPU variant was cached; no GPU load or inference was attempted. |
+
+The local harness reported three usable combinations and three failures and exited 1 as expected. The two CPU variants were unloaded after the run. Native GPU/NPU inference remains unverified on this machine. Use a matching model graph and registered EP for Windows ML, or a cached device-specific variant for Foundry Local. Do not infer model compatibility from hardware presence or catalogue visibility alone.
+
+Repeat Foundry Local run (API 1.0.32, 2026-12-24): `foundry cache list -o json` listed exactly four cached variants, none loaded. The harness was run with `AEGIS_LIVE_FOUNDRYLOCAL_ENDPOINT=http://127.0.0.1:58728/v1/chat/completions` and `AEGIS_LIVE_FOUNDRYLOCAL_DEVICE_MODELS` set to those four IDs, without `AEGIS_LIVE_WINML_MODEL_DIRECTORY` and without any EP registration switch. It printed the following output verbatim, with no generated text, and exited 1:
+
+```text
+Windows ML Cpu: registered=CPUExecutionProvider
+Windows ML Gpu: registered=DmlExecutionProvider
+Windows ML Npu: registered=none
+FoundryLocal Phi-4-generic-cpu:2 Cpu: Usable ep=CPUExecutionProvider latencyMs=19184 reason=none
+FoundryLocal Phi-4-generic-cpu:2 Gpu: Unavailable ep=unknown latencyMs=0 reason=FoundryLocalVariantNotAdvertised
+FoundryLocal Phi-4-generic-cpu:2 Npu: Unavailable ep=unknown latencyMs=0 reason=FoundryLocalVariantNotAdvertised
+FoundryLocal Phi-4-reasoning-generic-cpu:1 Cpu: Usable ep=CPUExecutionProvider latencyMs=29007 reason=none
+FoundryLocal Phi-4-reasoning-generic-cpu:1 Gpu: Unavailable ep=unknown latencyMs=0 reason=FoundryLocalVariantNotAdvertised
+FoundryLocal Phi-4-reasoning-generic-cpu:1 Npu: Unavailable ep=unknown latencyMs=0 reason=FoundryLocalVariantNotAdvertised
+FoundryLocal phi-4-mini-instruct-openvino-npu:3 Cpu: Unavailable ep=unknown latencyMs=0 reason=FoundryLocalVariantNotAdvertised
+FoundryLocal phi-4-mini-instruct-openvino-npu:3 Gpu: Unavailable ep=unknown latencyMs=0 reason=FoundryLocalVariantNotAdvertised
+FoundryLocal phi-4-mini-instruct-openvino-npu:3 Npu: Failed ep=OpenVINOExecutionProvider latencyMs=6 reason=FoundryLocalLoadHttp500
+FoundryLocal Phi-4-mini-reasoning-openvino-npu:3 Cpu: Unavailable ep=unknown latencyMs=0 reason=FoundryLocalVariantNotAdvertised
+FoundryLocal Phi-4-mini-reasoning-openvino-npu:3 Gpu: Unavailable ep=unknown latencyMs=0 reason=FoundryLocalVariantNotAdvertised
+FoundryLocal Phi-4-mini-reasoning-openvino-npu:3 Npu: Failed ep=OpenVINOExecutionProvider latencyMs=5 reason=FoundryLocalLoadHttp500
+2 usable device/model combination(s), 2 failed.
+```
+
+`Unavailable`/`FoundryLocalVariantNotAdvertised` means that the configured variant is built for a different device, so the harness does not attempt it. A direct `GET /models/load/<id>` for each NPU variant returned HTTP 500 with `Error creating execution provider: [ONNXRuntimeError] : 9 : NOT_IMPLEMENTED : Experimental function OrtEpApi_ReleaseEpContextConfig_SinceV28 is not available in this build`. This shows that the cached OpenVINO NPU plug-in EP requires a newer ONNX Runtime than the one bundled with Foundry Local 0.14.0. It is a runtime incompatibility, not missing hardware. Both CPU variants were then unloaded with `foundry model unload`, and `/models/loaded` returned `[]`. No model or EP was downloaded.
+
 ### Deployment artefacts and failure-testing runbook (API 1.0.25)
 
 [`deploy/`](../deploy/README.md) contains placeholder-only templates for the chosen targets; none has been deployed. Each keeps `Aegis__GoalWorker__Enabled=false`, holds no secret and does not choose an outbox sink.
@@ -354,7 +394,7 @@ Limits:
 
 AEGIS targets Windows. `Aegis.sln` includes the ASP.NET Core, Blazor and WPF samples and their offline smoke tests. See the [samples guide](../samples/README.md) for role routing, shared history and provider configuration. Only the sample API uses provider credentials; the clients use its loopback API. The sample does not enable the production goal worker.
 
-API 1.0.19 adds the opt-in `WindowsMl` roster kind. Hosts must explicitly register an adapter factory; the production API does not do so. The sample host runs the Windows ML build of ONNX Runtime GenAI in-process over trusted local CPU model assets, with no endpoint or credentials. Default sample execution still uses the offline echo provider. Foundry Local remains a separate loopback HTTP profile with a dynamically assigned port. See the [Windows ML setup](../samples/README.md#windows-ml-on-device-setup) for model and template requirements, generation limits and preview status.
+The API and sample hosts support the opt-in `WindowsMl` roster kind, using ONNX Runtime GenAI in-process with trusted local model assets and no endpoint or credentials. Model entries can prefer NPU, GPU and CPU in order and default to CPU. A device-specific model load failure permits fallback only before generation. The default sample remains offline echo. Foundry Local uses a separate loopback HTTP profile and explicit device variant IDs. See the [Windows ML setup](../samples/README.md#windows-ml-on-device-setup) for model and template requirements and [local validation](../tools/Aegis.LiveValidation/README.md#local-device-checks) for the independent inference probe.
 
 Install a compatible .NET 11 SDK and access the repository on the new computer. From the repository root:
 

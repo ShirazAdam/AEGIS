@@ -19,6 +19,8 @@ public sealed class SampleApiTests
         Assert.Equal(["planner", "writer"], roles.Select(route => route.Role));
         Assert.All(roles, role => Assert.Equal(new ModelRoute("echo", "offline", "Restricted"), Assert.Single(role.Priority)));
         Assert.Empty(await api.HistoryAsync());
+        Assert.Empty(await api.LocalModelsAsync());
+        Assert.Empty(await api.CheckDevicesAsync());
 
         var first = await api.SendAsync(new PromptRequest("planner", "First prompt", "Public"));
         Assert.Equal(new PromptReply("Offline echo (2 messages): First prompt", "echo", "offline", true), first);
@@ -42,9 +44,11 @@ public sealed class SampleApiTests
         rebinding.Headers.Host = "not-local.example.test";
         using var hostResponse = await client.SendAsync(rebinding);
         using var roleResponse = await client.PostAsJsonAsync("prompt", new PromptRequest("unconfigured", "Example", "Public"));
+        using var deviceResponse = await client.PostAsJsonAsync("prompt", new PromptRequest("planner", "Example", "Public", "1"));
 
         Assert.Equal(HttpStatusCode.BadRequest, hostResponse.StatusCode);
         Assert.Equal(HttpStatusCode.BadRequest, roleResponse.StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest, deviceResponse.StatusCode);
         Assert.Empty(await new SampleApi(client).HistoryAsync());
     }
 }

@@ -7,6 +7,25 @@
         <option value="@role.Role">@role.Role</option>
     }
 </select>
+@if (_models.Length != 0)
+{
+    <label for="device">Preferred local device</label>
+    <select id="device" @bind="_device" disabled="@_busy">
+        <option value="">Configured order</option>
+        <option value="Cpu">CPU</option><option value="Gpu">GPU</option><option value="Npu">NPU</option>
+    </select>
+    <h2>Local model devices</h2>
+    <table>
+        <thead><tr><th scope="col">Model</th><th scope="col">CPU</th><th scope="col">GPU</th><th scope="col">NPU</th></tr></thead>
+        <tbody>
+            @foreach (var model in _models)
+            {
+                <tr><th scope="row">@model.Provider / @model.Model</th><td>@model.Cpu</td><td>@model.Gpu</td><td>@model.Npu</td></tr>
+            }
+        </tbody>
+    </table>
+    <button type="button" @onclick="CheckDevicesAsync" disabled="@_busy">Check local inference</button>
+}
 <label for="classification">Classification</label>
 <select id="classification" @bind="_classification" disabled="@_busy">
     <option>Public</option><option>Internal</option><option>Confidential</option><option>Restricted</option>
@@ -28,8 +47,10 @@
 @code {
     private RoleRoutes[] _roles = [];
     private HistoryTurn[] _history = [];
+    private LocalModelCapabilities[] _models = [];
     private string _role = string.Empty;
     private string _classification = "Public";
+    private string _device = string.Empty;
     private string _prompt = string.Empty;
     private string? _status;
     private bool _busy;
@@ -47,11 +68,31 @@
                 _role = _roles.FirstOrDefault()?.Role ?? string.Empty;
             }
             _history = await Api.HistoryAsync();
+            _models = await Api.LocalModelsAsync();
             _status = null;
         }
+
         catch (HttpRequestException)
         {
             _status = "Cannot read the sample API. Check that the ASP.NET sample is running.";
+        }
+        finally
+        {
+            _busy = false;
+        }
+    }
+
+    private async Task CheckDevicesAsync()
+    {
+        _busy = true;
+        try
+        {
+            _models = await Api.CheckDevicesAsync();
+            _status = "Local device checks finished.";
+        }
+        catch (Exception exception) when (exception is HttpRequestException or OperationCanceledException)
+        {
+            _status = "The API did not complete the local device checks.";
         }
         finally
         {
@@ -70,9 +111,11 @@
         _busy = true;
         try
         {
-            var reply = await Api.SendAsync(new PromptRequest(_role, _prompt, _classification));
+            var reply = await Api.SendAsync(new PromptRequest(_role, _prompt, _classification,
+                string.IsNullOrEmpty(_device) ? null : _device));
             _prompt = string.Empty;
-            _status = $"{reply.Provider} / {reply.Model}: {reply.Text}"
+            var device = reply.Device is null ? "" : $" [{reply.Device.ToUpperInvariant()} {reply.ExecutionProvider}]";
+            _status = $"{reply.Provider} / {reply.Model}{device}: {reply.Text}"
                 + (reply.HistoryRecorded ? string.Empty : " (History was not recorded.)");
             _history = await Api.HistoryAsync();
         }

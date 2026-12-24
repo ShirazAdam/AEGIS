@@ -32,6 +32,7 @@ public partial class MainWindow : Window
             Role.ItemsSource = roles;
             Role.SelectedItem = roles.FirstOrDefault(item => item.Role == selected) ?? roles.FirstOrDefault();
             History.ItemsSource = await _api.HistoryAsync();
+            ShowDevices(await _api.LocalModelsAsync());
             Status.Text = string.Empty;
         }
         catch (HttpRequestException)
@@ -60,9 +61,11 @@ public partial class MainWindow : Window
         Toggle(false);
         try
         {
-            var reply = await _api.SendAsync(new PromptRequest(role.Role, Prompt.Text, (string)classification.Content));
+            var reply = await _api.SendAsync(new PromptRequest(role.Role, Prompt.Text, (string)classification.Content,
+                (PreferredDevice.SelectedItem as ComboBoxItem)?.Tag as string));
             Prompt.Clear();
-            Status.Text = $"{reply.Provider} / {reply.Model}: {reply.Text}"
+            var device = reply.Device is null ? "" : $" [{reply.Device.ToUpperInvariant()} {reply.ExecutionProvider}]";
+            Status.Text = $"{reply.Provider} / {reply.Model}{device}: {reply.Text}"
                 + (reply.HistoryRecorded ? string.Empty : " (History was not recorded.)");
             History.ItemsSource = await _api.HistoryAsync();
         }
@@ -80,6 +83,30 @@ public partial class MainWindow : Window
         }
     }
 
+    private async void CheckDevices(object sender, RoutedEventArgs e)
+    {
+        Toggle(false);
+        try
+        {
+            ShowDevices(await _api.CheckDevicesAsync());
+            Status.Text = "Local device checks finished.";
+        }
+        catch (Exception exception) when (exception is HttpRequestException or OperationCanceledException)
+        {
+            Status.Text = "The API did not complete the local device checks.";
+        }
+        finally
+        {
+            Toggle(true);
+        }
+    }
+
+    private void ShowDevices(LocalModelCapabilities[] models)
+    {
+        DeviceMatrix.ItemsSource = models;
+        Devices.Visibility = models.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+    }
+
     private void Toggle(bool enabled)
     {
         SendButton.IsEnabled = enabled && Role.SelectedItem is not null;
@@ -87,5 +114,7 @@ public partial class MainWindow : Window
         Prompt.IsEnabled = enabled;
         Role.IsEnabled = enabled;
         Classification.IsEnabled = enabled;
+        PreferredDevice.IsEnabled = enabled;
+        CheckDevicesButton.IsEnabled = enabled;
     }
 }

@@ -19,6 +19,11 @@ var configuration = new ConfigurationBuilder()
     .AddEnvironmentVariables()
     .Build();
 
+if (args.Contains("--devices", StringComparer.Ordinal))
+{
+    return await RunDevicesAsync(configuration, args);
+}
+
 IReadOnlyList<LiveCheck> checks;
 OidcCheck oidc;
 try
@@ -75,6 +80,69 @@ else
 
 Console.WriteLine($"{executed} check(s) run, {failures} not completed, {checks.Count + 1 - executed} skipped.");
 return failures == 0 ? 0 : 1;
+
+static async Task<int> RunDevicesAsync(IConfiguration configuration, string[] args)
+{
+    try
+    {
+        if (args.Any(arg => arg is not ("--devices" or "--register-installed-eps" or "--download-eps")) ||
+            args.Contains("--register-installed-eps") && args.Contains("--download-eps"))
+        {
+            Console.Error.WriteLine("Use --devices with at most one of --register-installed-eps or --download-eps.");
+            return 2;
+        }
+
+        var checks = LiveValidationPlan.BuildDevices(configuration);
+        var catalogue = new WindowsMlDeviceCatalogue();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromMinutes(20));
+        if (args.Contains("--register-installed-eps") || args.Contains("--download-eps"))
+        {
+            await WindowsMlDeviceCatalogue.RegisterAsync(args.Contains("--download-eps"), timeout.Token);
+        }
+
+        var available = catalogue.Enumerate();
+        foreach (var device in Enum.GetValues<LocalComputeDevice>())
+        {
+            var providers = available.Where(entry => entry.Device == device).Select(entry => entry.ExecutionProvider).ToArray();
+            Console.WriteLine($"Windows ML {device}: registered={string.Join(", ", providers.DefaultIfEmpty("none"))}");
+        }
+
+        var usable = 0;
+        var failed = 0;
+        foreach (var check in checks)
+        {
+            var settings = new ConfigurationBuilder().AddInMemoryCollection(check.Configuration).Build();
+            var services = new ServiceCollection();
+            var roster = services.AddAegisModelRoster(settings, provider => _ => new WindowsMlProvider(provider,
+                device => new OnnxWindowsMlTextGenerator(check.WindowsMlModelDirectory!, device), catalogue));
+            await using var container = services.BuildServiceProvider();
+            var probe = new LocalDeviceChecks(roster, container.GetServices<ILocalDeviceRuntime>());
+            foreach (var model in await probe.RefreshAsync(true, timeout.Token))
+            foreach (var device in model.Devices)
+            {
+                Console.WriteLine($"{check.Name} {model.ModelId} {device.Device}: {device.Status} " +
+                    $"ep={device.ExecutionProvider ?? "unknown"} latencyMs={device.LatencyMilliseconds} reason={device.Reason ?? "none"}");
+                if (device.Status == LocalDeviceStatus.Usable) usable++;
+                if (device.Status == LocalDeviceStatus.Failed) failed++;
+            }
+        }
+
+        Console.WriteLine($"{usable} usable device/model combination(s), {failed} failed.");
+        return failed > 0 || checks.Count > 0 && usable == 0 ? 1 : 0;
+    }
+    catch (ModelRosterValidationException exception)
+    {
+        Console.Error.WriteLine($"Device configuration error: {exception.Message}");
+        return 2;
+    }
+    catch (Exception exception) when (exception is OperationCanceledException or InvalidOperationException or
+        System.Runtime.InteropServices.COMException or DllNotFoundException or TypeInitializationException or
+        Microsoft.ML.OnnxRuntime.OnnxRuntimeException)
+    {
+        Console.Error.WriteLine($"Device validation stopped: {exception.GetType().Name}.");
+        return 1;
+    }
+}
 
 static async Task<(string Outcome, string? ErrorCode, long LatencyMs)> RunProviderAsync(LiveCheck check)
 {

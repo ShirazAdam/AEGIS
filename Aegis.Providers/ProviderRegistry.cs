@@ -3,6 +3,7 @@ using System.Text;
 using System.Text.Json;
 using Aegis.Agents;
 using Aegis.Audit;
+using Aegis.Observability;
 using Aegis.DataContext;
 using Aegis.Governance;
 
@@ -296,7 +297,7 @@ public sealed class ProviderExecutionService
                         instructions,
                         invocation.Input,
                         context,
-                        history);
+                        history) { PreferredDevice = invocation.PreferredDevice };
                     var inputHash = HashInput(providerRequest);
                     var key = new ProviderOperationKey(scope.TenantId, scope.ExecutionId, invocation.OperationId);
 
@@ -556,11 +557,17 @@ public sealed class ProviderExecutionService
             }
 
             providerInvoked = true;
+            using var dispatchActivity = AegisTelemetry.ActivitySource.StartActivity("provider.dispatch");
             var response = claim is { ReconciliationOnly: true }
                 ? await RetrieveAsync(reconciler ?? throw new InvalidOperationException("Provider lookup is unavailable."),
                     claim, request, cancellationToken)
                 : await provider.ExecuteAsync(request, cancellationToken);
             ValidateResponse(capabilities, request, response);
+            if (response.LocalDevice is { } local)
+            {
+                dispatchActivity?.SetTag("aegis.device", local.Device.ToString());
+                dispatchActivity?.SetTag("aegis.execution_provider", local.ExecutionProvider);
+            }
             var phase = response.Outcome == ProviderExecutionOutcome.Completed
                 ? AuditEventPhase.Completed
                 : AuditEventPhase.Failed;
@@ -722,7 +729,8 @@ public sealed class ProviderExecutionService
             response.Usage?.InputTokens,
             response.Usage?.OutputTokens,
             response.Cost,
-            cancellationToken);
+            cancellationToken,
+            response.LocalDevice);
 
     private async ValueTask AppendEventAsync(
         ProviderExecutionRequest request,
@@ -738,7 +746,8 @@ public sealed class ProviderExecutionService
         long? inputTokens,
         long? outputTokens,
         ProviderCost cost,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        LocalExecutionDevice? localDevice = null)
     {
         var auditEvent = new ProviderExecutionEvent(
             request.ProviderId,
@@ -761,13 +770,20 @@ public sealed class ProviderExecutionService
             request.History.IsEmpty ? null : request.History.OmittedTurnCount,
             request.History.IsEmpty ? null : HashHistory(request.History),
             auditOperationId == request.OperationId ? null : request.OperationId,
-            lookup)
+            lookup,
+            localDevice?.Device.ToString(),
+            localDevice?.ExecutionProvider,
+            localDevice?.ModelVariant)
             .ToAuditEvent(scope.TenantId, scope.ExecutionId, scope.ActorId);
         await _auditEventStore.AppendAsync(auditEvent, cancellationToken);
     }
 
     private static string HashInput(ProviderExecutionRequest request)
     {
+        if (request.PreferredDevice is { } preferred)
+        {
+            return HashInputWithDevice(request, preferred);
+        }
         // Requests without history keep their established input hash.
         var bytes = request.History.IsEmpty
             ? JsonSerializer.SerializeToUtf8Bytes(new
@@ -785,6 +801,16 @@ public sealed class ProviderExecutionService
             });
         return Convert.ToHexString(SHA256.HashData(bytes));
     }
+
+    private static string HashInputWithDevice(ProviderExecutionRequest request, LocalComputeDevice preferred) =>
+        Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            request.Input,
+            request.Instructions,
+            request.Context,
+            History = HistoryPayload(request.History),
+            PreferredDevice = preferred.ToString()
+        })));
 
     private static string HashHistory(ProviderConversationHistory history) =>
         Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(HistoryPayload(history))));

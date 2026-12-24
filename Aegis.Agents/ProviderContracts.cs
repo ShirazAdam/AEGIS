@@ -259,6 +259,10 @@ public sealed record ProviderConversationHistory
     }
 }
 
+public enum LocalComputeDevice { Cpu, Gpu, Npu }
+
+public sealed record LocalExecutionDevice(LocalComputeDevice Device, string? ExecutionProvider, string? ModelVariant = null);
+
 public sealed record ProviderExecutionRequest
 {
     public Guid TenantId { get; }
@@ -272,6 +276,7 @@ public sealed record ProviderExecutionRequest
     public string Input { get; }
     public DataContextDocument? Context { get; }
     public ProviderConversationHistory History { get; }
+    public LocalComputeDevice? PreferredDevice { get; init; }
 
     public ProviderExecutionRequest(
         Guid tenantId,
@@ -331,6 +336,7 @@ public sealed record ProviderExecutionRequest
 
 public sealed record ProviderExecutionResponse
 {
+    public LocalExecutionDevice? LocalDevice { get; init; }
     public Guid OperationId { get; }
     public string ProviderId { get; }
     public string? ProviderRequestId { get; }

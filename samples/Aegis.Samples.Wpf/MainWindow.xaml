@@ -16,6 +16,26 @@
                     <ComboBoxItem>Confidential</ComboBoxItem><ComboBoxItem>Restricted</ComboBoxItem>
                 </ComboBox>
             </WrapPanel>
+            <StackPanel x:Name="Devices" Visibility="Collapsed">
+                <WrapPanel>
+                    <Label Target="{Binding ElementName=PreferredDevice}" Content="Preferred local _device" />
+                    <ComboBox x:Name="PreferredDevice" Width="150" SelectedIndex="0">
+                        <ComboBoxItem>Configured order</ComboBoxItem>
+                        <ComboBoxItem Tag="Cpu">CPU</ComboBoxItem><ComboBoxItem Tag="Gpu">GPU</ComboBoxItem><ComboBoxItem Tag="Npu">NPU</ComboBoxItem>
+                    </ComboBox>
+                    <Button x:Name="CheckDevicesButton" Content="_Check local inference" Margin="8,0" Padding="8,2" Click="CheckDevices" />
+                </WrapPanel>
+                <DataGrid x:Name="DeviceMatrix" AutomationProperties.Name="Local model devices" IsReadOnly="True"
+                          MaxHeight="125" AutoGenerateColumns="False">
+                    <DataGrid.Columns>
+                        <DataGridTextColumn Header="Provider" Binding="{Binding Provider}" />
+                        <DataGridTextColumn Header="Model" Binding="{Binding Model}" />
+                        <DataGridTextColumn Header="CPU" Binding="{Binding Cpu}" />
+                        <DataGridTextColumn Header="GPU" Binding="{Binding Gpu}" />
+                        <DataGridTextColumn Header="NPU" Binding="{Binding Npu}" />
+                    </DataGrid.Columns>
+                </DataGrid>
+            </StackPanel>
             <Label Target="{Binding ElementName=Prompt}" Content="_Prompt" />
             <TextBox x:Name="Prompt" Height="68" MaxLength="2000" TextWrapping="Wrap" AcceptsReturn="True" />
             <WrapPanel Margin="0,8">

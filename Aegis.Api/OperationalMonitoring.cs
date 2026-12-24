@@ -2,6 +2,7 @@ using System.Data;
 using System.Diagnostics.Metrics;
 using Aegis.Observability;
 using Aegis.Persistence;
+using Aegis.Providers;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.Data.SqlClient;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
@@ -20,6 +21,11 @@ internal static class OperationalMonitoring
         checks.AddCheck("sql", new SqlReadyCheck(connectionString, false), tags: ["ready"], timeout: timeout);
         checks.AddCheck("schema", new SqlReadyCheck(connectionString, true), tags: ["ready"], timeout: timeout);
         checks.AddCheck<OrleansReadyCheck>("orleans", tags: ["ready"], timeout: timeout);
+        if (DeviceChecksEnabled(builder.Configuration))
+        {
+            checks.AddCheck<LocalComputeHealthCheck>("local-devices", tags: ["local-devices"],
+                timeout: TimeSpan.FromMinutes(2));
+        }
 
         if (builder.Configuration.GetValue<bool>("Aegis:Telemetry:SnapshotsEnabled"))
         {
@@ -52,9 +58,33 @@ internal static class OperationalMonitoring
         {
             Predicate = check => check.Tags.Contains("ready")
         });
+        if (DeviceChecksEnabled(app.Configuration))
+        {
+            app.MapHealthChecks("/health/local-devices", new HealthCheckOptions
+            {
+                Predicate = check => check.Tags.Contains("local-devices"),
+                ResponseWriter = (context, report) => context.Response.WriteAsJsonAsync(
+                    report.Entries["local-devices"].Data, context.RequestAborted)
+            }).RequireAuthorization();
+        }
     }
+
+    private static bool DeviceChecksEnabled(IConfiguration configuration) =>
+        configuration.GetSection(ModelRoster.ConfigurationSectionPath).Exists() &&
+        configuration.GetValue<bool>("Aegis:LocalDevices:HealthProbeEnabled");
 }
 
+internal sealed class LocalComputeHealthCheck(LocalDeviceChecks checks) : IHealthCheck
+{
+    public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
+    {
+        var reports = await checks.RefreshAsync(true, cancellationToken);
+        var data = new Dictionary<string, object> { ["models"] = reports };
+        return reports.Any(report => report.Devices.Any(device => device.Status == LocalDeviceStatus.Failed))
+            ? HealthCheckResult.Degraded("Some local model device probes failed.", data: data)
+            : HealthCheckResult.Healthy("Local model device checks completed.", data);
+    }
+}
 internal sealed class SqlReadyCheck(string? connectionString, bool checkSchema) : IHealthCheck
 {
     public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
