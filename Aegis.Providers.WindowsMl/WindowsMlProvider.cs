@@ -57,10 +57,11 @@ public sealed class WindowsMlProvider : IExecutionProvider, ILocalDeviceRuntime,
     public string ProviderId => Capabilities.ProviderId;
     public ProviderCapabilities Capabilities { get; }
 
-    public static WindowsMlProvider FromConfiguration(ModelRosterProvider provider, IConfiguration configuration)
+    public static WindowsMlProvider FromConfiguration(ModelRosterProvider provider, IConfiguration configuration,
+        string? directoryOverride = null)
     {
         var key = $"Aegis:WindowsMl:{provider.Id}:ModelDirectory";
-        var directory = configuration[key];
+        var directory = directoryOverride ?? configuration[key];
         if (string.IsNullOrWhiteSpace(directory))
         {
             throw new ModelRosterValidationException($"Set {key} before enabling Windows ML.");
