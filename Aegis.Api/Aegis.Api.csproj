@@ -10,6 +10,7 @@
     <ProjectReference Include="..\Aegis.DataDiscovery\Aegis.DataDiscovery.csproj" />
     <ProjectReference Include="..\Aegis.Governance\Aegis.Governance.csproj" />
     <ProjectReference Include="..\Aegis.Providers\Aegis.Providers.csproj" />
+    <ProjectReference Include="..\Aegis.Providers.WindowsMl\Aegis.Providers.WindowsMl.csproj" />
     <ProjectReference Include="..\Aegis.Agents\Aegis.Agents.csproj" />
     <ProjectReference Include="..\Aegis.Tools\Aegis.Tools.csproj" />
     <ProjectReference Include="..\Aegis.Mcp\Aegis.Mcp.csproj" />
@@ -29,8 +30,8 @@
   </ItemGroup>
 
   <PropertyGroup>
-    <TargetFramework>net11.0</TargetFramework>
-    <Version>1.0.27</Version>
+    <TargetFramework>net11.0-windows10.0.18362.0</TargetFramework>
+    <Version>1.0.28</Version>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>

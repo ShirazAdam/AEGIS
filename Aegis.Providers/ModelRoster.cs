@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using Aegis.Agents;
 using Aegis.DataContext;
 using Aegis.Models;
 using Amazon;
@@ -89,6 +90,8 @@ public sealed class ModelRosterModelOptions
     public string? EvidenceSource { get; set; }
     public DateTimeOffset? EvidenceObservedAt { get; set; }
     public int? HistoryBudgetCharacters { get; set; }
+    public List<string>? Devices { get; set; }
+    public Dictionary<string, string>? DeviceModelIds { get; set; }
 }
 
 public sealed class ModelRosterCostOptions
@@ -113,7 +116,10 @@ public sealed record ModelRosterProvider(
     string? ManagedIdentityClientId = null,
     ProviderRecoveryLookup RecoveryLookup = ProviderRecoveryLookup.None,
     string? RecoveryNamespace = null,
-    string? MaxOutputTokensParameter = null);
+    string? MaxOutputTokensParameter = null)
+{
+    public IReadOnlyList<ModelRosterModel> Models { get; init; } = [];
+}
 
 public sealed record ModelRosterModel(
     string ProviderId,
@@ -126,6 +132,9 @@ public sealed record ModelRosterModel(
     int HistoryBudgetCharacters = ModelRoster.DefaultHistoryBudgetCharacters)
 {
     public string RouteId => $"{ProviderId}/{ModelId}";
+    public IReadOnlyList<LocalComputeDevice> Devices { get; init; } = [];
+    public IReadOnlyDictionary<LocalComputeDevice, string> DeviceModelIds { get; init; } =
+        new ReadOnlyDictionary<LocalComputeDevice, string>(new Dictionary<LocalComputeDevice, string>());
 }
 
 public sealed record ModelRosterRole(string Name, IReadOnlyList<ModelRosterModel> Priority);
@@ -482,7 +491,10 @@ public sealed class ModelRoster
                 provider.MaxOutputTokens is null
                     ? null
                     : provider.MaxOutputTokensParameter ?? (kind is ModelProviderKind.Local or ModelProviderKind.Foundry
-                        or ModelProviderKind.OpenAiCompatible ? OpenAiCompatibleProvider.MaxCompletionTokensParameter : null)));
+                        or ModelProviderKind.OpenAiCompatible ? OpenAiCompatibleProvider.MaxCompletionTokensParameter : null))
+            {
+                Models = modelIds.Select(id => models[$"{providerId}/{id}"]).ToList().AsReadOnly()
+            });
         }
 
         if (models.Count > MaximumModels)
@@ -558,6 +570,34 @@ public sealed class ModelRoster
 
         var modelId = Identifier(model.Id, $"model Id under provider '{providerId}'", 191, allowSlash: true);
         var routeId = $"{providerId}/{modelId}";
+        var devices = (model.Devices ?? (providerKind is ModelProviderKind.Local or ModelProviderKind.WindowsMl
+                ? ["Cpu"] : []))
+            .Select(device => ParseEnum<LocalComputeDevice>(device, $"model '{routeId}' Devices")).ToArray();
+        var variants = new Dictionary<LocalComputeDevice, string>();
+        foreach (var pair in model.DeviceModelIds ?? [])
+        {
+            var device = ParseEnum<LocalComputeDevice>(pair.Key, $"model '{routeId}' DeviceModelIds");
+            var variant = Identifier(pair.Value, $"model '{routeId}' {device} variant", 191, allowSlash: false);
+            if (!devices.Contains(device) || !variants.TryAdd(device, variant))
+            {
+                throw Invalid($"Model '{routeId}' must map each configured device at most once.");
+            }
+            var separator = variant.LastIndexOf(':');
+            if (separator <= 0 || !int.TryParse(variant.AsSpan(separator + 1), out var version) || version <= 0 ||
+                !variant.AsSpan(0, separator).EndsWith($"-{device}", StringComparison.OrdinalIgnoreCase))
+            {
+                throw Invalid($"Model '{routeId}' requires an exact Foundry Local variant ID ending in '-{device.ToString().ToLowerInvariant()}:<version>'.");
+            }
+        }
+
+        if (devices.Distinct().Count() != devices.Length ||
+            (providerKind is ModelProviderKind.Local or ModelProviderKind.WindowsMl ? devices.Length == 0 : devices.Length != 0) ||
+            providerKind != ModelProviderKind.Local && variants.Count != 0 ||
+            providerKind == ModelProviderKind.Local && (variants.Count != 0 || devices.Any(device => device != LocalComputeDevice.Cpu)) &&
+            (variants.Count != devices.Length || variants.Values.Distinct(StringComparer.OrdinalIgnoreCase).Count() != variants.Count))
+        {
+            throw Invalid($"Model '{routeId}' must have a valid device order and unique local model variants for each device when using DeviceModelIds.");
+        }
         if (providerKind is ModelProviderKind.WindowsMl or ModelProviderKind.Anthropic && model.SupportsTools is true)
         {
             throw Invalid($"{providerKind} model '{routeId}' does not support tools.");
@@ -650,7 +690,11 @@ public sealed class ModelRoster
             classification,
             capability,
             costCap,
-            historyBudget);
+            historyBudget)
+        {
+            Devices = Array.AsReadOnly(devices),
+            DeviceModelIds = new ReadOnlyDictionary<LocalComputeDevice, string>(variants)
+        };
     }
 
     private static ModelCostQuote? Cost(ModelRosterCostOptions? cost, string routeId, string name)

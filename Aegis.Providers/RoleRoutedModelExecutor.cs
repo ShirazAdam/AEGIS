@@ -27,7 +27,8 @@ public static class ProviderFailureClassifier
     {
         OpenAiCompatibleProvider.ProviderUnreachableErrorCode,
         OpenAiCompatibleProvider.ProviderAuthenticationRejectedErrorCode,
-        OpenAiCompatibleProvider.ProviderCredentialUnavailableErrorCode
+        OpenAiCompatibleProvider.ProviderCredentialUnavailableErrorCode,
+        LocalDeviceRouting.UnavailableErrorCode
     }.ToFrozenSet(StringComparer.Ordinal);
 
     public static ProviderFailureClass Classify(Exception exception)
@@ -185,7 +186,7 @@ public sealed class RoleRoutedModelExecutor
                 invocation.ConversationId,
                 invocation.Input,
                 invocation.ContextRequest,
-                attemptOperationId);
+                attemptOperationId) { PreferredDevice = invocation.PreferredDevice };
             try
             {
                 response = await _executionService.ExecuteAttemptAsync(

@@ -11,10 +11,14 @@ public sealed class ProjectStructureTests
 
         Assert.NotEmpty(projects);
         Assert.All(projects, project =>
-            Assert.Equal("net11.0", XDocument.Load(project).Root?
+        {
+            var target = Path.GetFileNameWithoutExtension(project) is "Aegis.Api" or "Aegis.Providers.WindowsMl" or
+                "Aegis.LiveValidation" ? "net11.0-windows10.0.18362.0" : "net11.0";
+            Assert.Equal(target, XDocument.Load(project).Root?
                 .Element("PropertyGroup")?
                 .Element("TargetFramework")?
-                .Value));
+                .Value);
+        });
     }
 
     [Fact]

@@ -160,9 +160,15 @@ public static class ModelRosterServiceCollectionExtensions
                 MaxOutputTokensParameter = provider.MaxOutputTokensParameter ?? OpenAiCompatibleProvider.MaxCompletionTokensParameter
             }),
             tokenCredential);
-        return lookup
-            ? new StoredCompletionRecoveryProvider(adapter,
-                StoredCompletionRecoveryProvider.ComposeNamespace(provider, provider.RecoveryNamespace!))
+        if (lookup)
+        {
+            return new StoredCompletionRecoveryProvider(adapter,
+                StoredCompletionRecoveryProvider.ComposeNamespace(provider, provider.RecoveryNamespace!));
+        }
+
+        return provider.Kind == ModelProviderKind.Local &&
+            provider.Models.Any(model => model.DeviceModelIds.Count != 0)
+            ? new FoundryLocalDeviceProvider(provider, adapter, httpClient)
             : adapter;
     }
 }

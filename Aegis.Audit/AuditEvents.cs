@@ -971,6 +971,9 @@ public sealed record ProviderExecutionEvent
     public string? HistoryHash { get; }
     public Guid? OriginalOperationId { get; }
     public bool ReconciliationOnly { get; }
+    public string? LocalDevice { get; }
+    public string? ExecutionProvider { get; }
+    public string? ModelVariant { get; }
 
     public ProviderExecutionEvent(
         string providerId,
@@ -993,7 +996,10 @@ public sealed record ProviderExecutionEvent
         int? historyOmittedTurnCount = null,
         string? historyHash = null,
         Guid? originalOperationId = null,
-        bool reconciliationOnly = false)
+        bool reconciliationOnly = false,
+        string? localDevice = null,
+        string? executionProvider = null,
+        string? modelVariant = null)
     {
         ProviderId = AuditEventValidation.Required(providerId, nameof(providerId), 64);
         ModelId = AuditEventValidation.Required(modelId, nameof(modelId), 191);
@@ -1054,6 +1060,9 @@ public sealed record ProviderExecutionEvent
         HistoryHash = AuditEventValidation.OptionalHash(historyHash, nameof(historyHash));
         OriginalOperationId = originalOperationId;
         ReconciliationOnly = reconciliationOnly;
+        LocalDevice = localDevice is null ? null : AuditEventValidation.Required(localDevice, nameof(localDevice), 8);
+        ExecutionProvider = executionProvider is null ? null : AuditEventValidation.Required(executionProvider, nameof(executionProvider), 64);
+        ModelVariant = modelVariant is null ? null : AuditEventValidation.Required(modelVariant, nameof(modelVariant), 191);
     }
 
     public AuditEvent ToAuditEvent(
@@ -1093,7 +1102,10 @@ public sealed record ProviderExecutionEvent
                 ("historyOmittedTurnCount", HistoryOmittedTurnCount?.ToString(System.Globalization.CultureInfo.InvariantCulture)),
                 ("historySha256", HistoryHash),
                 ("originalOperationId", OriginalOperationId?.ToString("D")),
-                ("reconciliationOnly", ReconciliationOnly ? "True" : null)));
+                ("reconciliationOnly", ReconciliationOnly ? "True" : null),
+                ("localDevice", LocalDevice),
+                ("executionProvider", ExecutionProvider),
+                ("modelVariant", ModelVariant)));
 }
 
 public sealed record ValidationEvent

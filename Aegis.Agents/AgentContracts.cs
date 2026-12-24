@@ -20,6 +20,7 @@ public sealed record AgentInvocationRequest
     public Guid OperationId { get; }
     public string Input { get; }
     public DataContextRequest? ContextRequest { get; }
+    public LocalComputeDevice? PreferredDevice { get; init; }
 
     public AgentInvocationRequest(
         Guid tenantId,

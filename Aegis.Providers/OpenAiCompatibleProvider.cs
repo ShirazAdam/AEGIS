@@ -213,9 +213,13 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
     public string ProviderId { get; }
     public ProviderCapabilities Capabilities { get; }
 
-    public async ValueTask<ProviderExecutionResponse> ExecuteAsync(
+    public ValueTask<ProviderExecutionResponse> ExecuteAsync(
         ProviderExecutionRequest request,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        ExecuteModelAsync(request, null, null, cancellationToken);
+
+    internal async ValueTask<ProviderExecutionResponse> ExecuteModelAsync(
+        ProviderExecutionRequest request, string? modelId, int? outputLimit, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(request);
         if (!StringComparer.Ordinal.Equals(request.ProviderId, ProviderId) ||
@@ -281,10 +285,10 @@ public sealed class OpenAiCompatibleProvider : IExecutionProvider
         message.Headers.TryAddWithoutValidation("Idempotency-Key", operationTag);
         var payload = new Dictionary<string, object>
         {
-            ["model"] = request.ModelId,
+            ["model"] = modelId ?? request.ModelId,
             ["messages"] = messages
         };
-        if (_maxOutputTokens is { } maxOutputTokens)
+        if ((outputLimit ?? _maxOutputTokens) is { } maxOutputTokens)
         {
             payload[_maxOutputTokensParameter] = maxOutputTokens;
         }

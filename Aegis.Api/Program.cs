@@ -9,6 +9,7 @@ using Aegis.Orleans;
 using Aegis.Orchestration;
 using Aegis.Persistence;
 using Aegis.Providers;
+using Aegis.Providers.WindowsMl;
 using Aegis.Tools;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -165,7 +166,8 @@ if (modelRosterConfigured && modelProviderSection.Exists())
 
 if (modelRosterConfigured)
 {
-    builder.Services.AddAegisModelRoster(builder.Configuration);
+    builder.Services.AddAegisModelRoster(builder.Configuration, provider => _ =>
+        WindowsMlProvider.FromConfiguration(provider, builder.Configuration));
 }
 else if (modelProviderSection.Exists())
 {

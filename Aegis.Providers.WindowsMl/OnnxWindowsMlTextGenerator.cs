@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using Aegis.Agents;
 using Microsoft.ML.OnnxRuntimeGenAI;
 
 namespace Aegis.Providers.WindowsMl;
@@ -12,10 +13,14 @@ public sealed class OnnxWindowsMlTextGenerator : IWindowsMlTextGenerator, IDispo
         DllImportSearchPath.AssemblyDirectory | DllImportSearchPath.UseDllDirectoryForDependencies));
     private readonly string _modelDirectory;
     private readonly string _template;
+    private readonly LocalExecutionDevice? _device;
+    private readonly bool _classifySetupFailures;
     private Model? _model;
 
-    public OnnxWindowsMlTextGenerator(string modelDirectory)
+    public OnnxWindowsMlTextGenerator(string modelDirectory, LocalExecutionDevice? device = null)
     {
+        _device = device;
+        _classifySetupFailures = device is not null;
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 18362) ||
             RuntimeInformation.ProcessArchitecture is not (Architecture.X64 or Architecture.Arm64))
         {
@@ -39,15 +44,31 @@ public sealed class OnnxWindowsMlTextGenerator : IWindowsMlTextGenerator, IDispo
         _template = File.ReadAllText(template.FullName);
     }
 
+    internal static void EnsureRuntimeLoaded() => _ = Runtime.Value;
+
     public WindowsMlGeneration Generate(IReadOnlyList<WindowsMlMessage> messages, int maxOutputTokens, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        if (_model is null)
+        try
         {
-            _ = Runtime.Value;
-            using var configuration = new Config(_modelDirectory);
-            configuration.ClearProviders();
-            _model = new Model(configuration);
+            if (_model is null)
+            {
+                EnsureRuntimeLoaded();
+                using var configuration = new Config(_modelDirectory);
+                configuration.ClearProviders();
+                if (_device is { Device: not LocalComputeDevice.Cpu, ExecutionProvider: { } ep })
+                {
+                    var alias = WindowsMlDeviceCatalogue.GenAiName(ep);
+                    configuration.AppendProvider(alias);
+                    configuration.SetDecoderProviderOptionsHardwareDeviceType(alias, _device.Device.ToString());
+                    configuration.Overlay("""{"model":{"decoder":{"session_options":{"config_entries":{"session.disable_cpu_ep_fallback":"1"}}}}}""");
+                }
+                _model = new Model(configuration);
+            }
+        }
+        catch (Exception exception) when (_classifySetupFailures && WindowsMlProvider.IsRuntimeFailure(exception))
+        {
+            throw new WindowsMlDeviceLoadException(exception);
         }
 
         token.ThrowIfCancellationRequested();

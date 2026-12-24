@@ -10,6 +10,7 @@
     <ProjectReference Include="..\Aegis.Mcp\Aegis.Mcp.csproj" />
     <ProjectReference Include="..\Aegis.Models\Aegis.Models.csproj" />
     <ProjectReference Include="..\Aegis.Orleans\Aegis.Orleans.csproj" />
+    <ProjectReference Include="..\Aegis.Observability\Aegis.Observability.csproj" />
   </ItemGroup>
 
   <ItemGroup>
