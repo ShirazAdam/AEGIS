@@ -20,6 +20,7 @@ public sealed class WindowsMlProvider : IExecutionProvider, ILocalDeviceRuntime,
 {
     private readonly Func<LocalExecutionDevice, IWindowsMlTextGenerator> _factory;
     private readonly IWindowsMlDeviceCatalogue? _catalogue;
+    private readonly Lazy<Task>? _registerInstalledProviders;
     private readonly Dictionary<LocalExecutionDevice, IWindowsMlTextGenerator> _generators = [];
     private static readonly LocalExecutionDevice Cpu = new(LocalComputeDevice.Cpu, "CPUExecutionProvider");
     private readonly IReadOnlyList<LocalComputeDevice> _devices;
@@ -35,7 +36,7 @@ public sealed class WindowsMlProvider : IExecutionProvider, ILocalDeviceRuntime,
     }
 
     public WindowsMlProvider(ModelRosterProvider provider, Func<LocalExecutionDevice, IWindowsMlTextGenerator> factory,
-        IWindowsMlDeviceCatalogue? catalogue)
+        IWindowsMlDeviceCatalogue? catalogue, bool registerInstalledProviders = false)
     {
         ArgumentNullException.ThrowIfNull(provider);
         ArgumentNullException.ThrowIfNull(factory);
@@ -47,6 +48,10 @@ public sealed class WindowsMlProvider : IExecutionProvider, ILocalDeviceRuntime,
 
         _factory = factory;
         _catalogue = catalogue;
+        if (registerInstalledProviders)
+        {
+            _registerInstalledProviders = new(() => WindowsMlDeviceCatalogue.RegisterAsync(allowDownloads: false));
+        }
         _devices = provider.Models.SingleOrDefault()?.Devices is { Count: > 0 } devices ? devices : [LocalComputeDevice.Cpu];
         _maxOutputTokens = provider.MaxOutputTokens.Value;
         _timeout = TimeSpan.FromSeconds(provider.TimeoutSeconds);
@@ -68,7 +73,7 @@ public sealed class WindowsMlProvider : IExecutionProvider, ILocalDeviceRuntime,
         }
 
         return new WindowsMlProvider(provider, device => new OnnxWindowsMlTextGenerator(directory, device),
-            new WindowsMlDeviceCatalogue());
+            new WindowsMlDeviceCatalogue(), configuration.GetValue<bool>("Aegis:WindowsMl:RegisterInstalledExecutionProviders"));
     }
 
     public async ValueTask<ProviderExecutionResponse> ExecuteAsync(
@@ -91,7 +96,7 @@ public sealed class WindowsMlProvider : IExecutionProvider, ILocalDeviceRuntime,
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             deadline.CancelAfter(_timeout);
             var messages = CreateMessages(request);
-            var targets = EnumerateDevices();
+            var targets = await EnumerateDevicesAsync(true, deadline.Token);
             foreach (var device in LocalDeviceRouting.InOrder(_devices, request.PreferredDevice))
             {
                 foreach (var target in targets.Where(target => target.Device == device))
@@ -105,7 +110,7 @@ public sealed class WindowsMlProvider : IExecutionProvider, ILocalDeviceRuntime,
                             ? Failure(request, ProviderExecutionOutcome.Uncertain, "WindowsMlInvalidOutput")
                             : new ProviderExecutionResponse(request.OperationId, ProviderId, ProviderExecutionOutcome.Completed,
                                 ProviderCost.Unknown, output: result.Text, usage: new ProviderUsage(result.InputTokens, result.OutputTokens))
-                                { LocalDevice = target };
+                            { LocalDevice = target };
                     }
                     catch (WindowsMlDeviceLoadException)
                     {
@@ -144,97 +149,105 @@ public sealed class WindowsMlProvider : IExecutionProvider, ILocalDeviceRuntime,
         }
     }
 
-        public async ValueTask<IReadOnlyList<LocalDeviceCheck>> InspectAsync(ModelRosterModel model, bool infer, CancellationToken token)
+    public async ValueTask<IReadOnlyList<LocalDeviceCheck>> InspectAsync(ModelRosterModel model, bool infer, CancellationToken token)
+    {
+        IReadOnlyList<LocalExecutionDevice> targets;
+        try
         {
-            IReadOnlyList<LocalExecutionDevice> targets;
-            try
+            targets = await EnumerateDevicesAsync(infer, token);
+        }
+        catch (Exception exception) when (IsRuntimeFailure(exception))
+        {
+            return Enum.GetValues<LocalComputeDevice>().Select(device => new LocalDeviceCheck(device, null,
+                LocalDeviceStatus.Failed, 0, "WindowsMlCatalogueUnavailable")).ToArray();
+        }
+        var checks = new List<LocalDeviceCheck>();
+        foreach (var device in Enum.GetValues<LocalComputeDevice>())
+        {
+            var candidates = targets.Where(target => target.Device == device).ToArray();
+            if (candidates.Length == 0 || !model.Devices.Contains(device))
             {
-                targets = EnumerateDevices();
+                checks.Add(new(device, candidates.FirstOrDefault()?.ExecutionProvider, LocalDeviceStatus.Unavailable, 0,
+                    candidates.Length == 0 ? "WindowsMlNoRegisteredExecutionProvider" : "DeviceNotConfigured"));
+                continue;
             }
-            catch (Exception exception) when (IsRuntimeFailure(exception))
+
+            foreach (var target in candidates)
             {
-                return Enum.GetValues<LocalComputeDevice>().Select(device => new LocalDeviceCheck(device, null,
-                    LocalDeviceStatus.Failed, 0, "WindowsMlCatalogueUnavailable")).ToArray();
-            }
-            var checks = new List<LocalDeviceCheck>();
-            foreach (var device in Enum.GetValues<LocalComputeDevice>())
-            {
-                var candidates = targets.Where(target => target.Device == device).ToArray();
-                if (candidates.Length == 0 || !model.Devices.Contains(device))
+                if (!infer)
                 {
-                    checks.Add(new(device, candidates.FirstOrDefault()?.ExecutionProvider, LocalDeviceStatus.Unavailable, 0,
-                        candidates.Length == 0 ? "WindowsMlNoRegisteredExecutionProvider" : "DeviceNotConfigured"));
+                    checks.Add(new(device, target.ExecutionProvider, LocalDeviceStatus.Available, 0, null));
                     continue;
                 }
 
-                foreach (var target in candidates)
-                {
-                    if (!infer)
-                    {
-                        checks.Add(new(device, target.ExecutionProvider, LocalDeviceStatus.Available, 0, null));
-                        continue;
-                    }
-
-                    var start = Stopwatch.GetTimestamp();
-                    string? reason;
-                    using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    deadline.CancelAfter(_timeout);
-                    try
-                    {
-                        await _generationSlot.WaitAsync(deadline.Token);
-                        try
-                        {
-                            var result = await GenerateAsync(target, [new("user", "Reply with OK.")], 8, deadline.Token);
-                            reason = result.OutputTokens is > 0 and <= 8 ? null : "WindowsMlNoGeneratedTokens";
-                        }
-                        finally
-                        {
-                            _generationSlot.Release();
-                        }
-                    }
-                    catch (WindowsMlDeviceLoadException)
-                    {
-                        reason = "WindowsMlModelLoadFailed";
-                    }
-                    catch (Exception exception) when (IsRuntimeFailure(exception) ||
-                        exception is OperationCanceledException && !token.IsCancellationRequested)
-                    {
-                        reason = "WindowsMlInferenceFailed";
-                    }
-
-                    checks.Add(new(device, target.ExecutionProvider, reason is null ? LocalDeviceStatus.Usable : LocalDeviceStatus.Failed,
-                        (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds, reason));
-                }
-            }
-
-            return checks;
-        }
-
-        private IReadOnlyList<LocalExecutionDevice> EnumerateDevices() => _catalogue?.Enumerate() ?? [Cpu];
-
-        private Task<WindowsMlGeneration> GenerateAsync(LocalExecutionDevice device, IReadOnlyList<WindowsMlMessage> messages,
-            int maxOutputTokens, CancellationToken token) => Task.Run(() =>
-        {
-            if (!_generators.TryGetValue(device, out var generator))
-            {
+                var start = Stopwatch.GetTimestamp();
+                string? reason;
+                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+                deadline.CancelAfter(_timeout);
                 try
                 {
-                    generator = _factory(device);
-                    _generators.Add(device, generator);
+                    await _generationSlot.WaitAsync(deadline.Token);
+                    try
+                    {
+                        var result = await GenerateAsync(target, [new("user", "Reply with OK.")], 8, deadline.Token);
+                        reason = result.OutputTokens is > 0 and <= 8 ? null : "WindowsMlNoGeneratedTokens";
+                    }
+                    finally
+                    {
+                        _generationSlot.Release();
+                    }
                 }
-                catch (Exception exception) when (exception is ArgumentException or PlatformNotSupportedException || IsRuntimeFailure(exception))
+                catch (WindowsMlDeviceLoadException)
                 {
-                    throw new WindowsMlDeviceLoadException(exception);
+                    reason = "WindowsMlModelLoadFailed";
                 }
+                catch (Exception exception) when (IsRuntimeFailure(exception) ||
+                    exception is OperationCanceledException && !token.IsCancellationRequested)
+                {
+                    reason = "WindowsMlInferenceFailed";
+                }
+
+                checks.Add(new(device, target.ExecutionProvider, reason is null ? LocalDeviceStatus.Usable : LocalDeviceStatus.Failed,
+                    (long)Stopwatch.GetElapsedTime(start).TotalMilliseconds, reason));
             }
+        }
 
-            return generator.Generate(messages, maxOutputTokens, token);
-        }, token);
+        return checks;
+    }
 
-        internal static bool IsRuntimeFailure(Exception exception) => exception is
-            Microsoft.ML.OnnxRuntimeGenAI.OnnxRuntimeGenAIException or Microsoft.ML.OnnxRuntime.OnnxRuntimeException or
-            DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or IOException or
-            TypeInitializationException;
+    private async ValueTask<IReadOnlyList<LocalExecutionDevice>> EnumerateDevicesAsync(bool register, CancellationToken token)
+    {
+        if (register && _registerInstalledProviders is { } registration)
+        {
+            await registration.Value.WaitAsync(token);
+        }
+
+        return _catalogue?.Enumerate() ?? [Cpu];
+    }
+
+    private Task<WindowsMlGeneration> GenerateAsync(LocalExecutionDevice device, IReadOnlyList<WindowsMlMessage> messages,
+        int maxOutputTokens, CancellationToken token) => Task.Run(() =>
+    {
+        if (!_generators.TryGetValue(device, out var generator))
+        {
+            try
+            {
+                generator = _factory(device);
+                _generators.Add(device, generator);
+            }
+            catch (Exception exception) when (exception is ArgumentException or PlatformNotSupportedException || IsRuntimeFailure(exception))
+            {
+                throw new WindowsMlDeviceLoadException(exception);
+            }
+        }
+
+        return generator.Generate(messages, maxOutputTokens, token);
+    }, token);
+
+    internal static bool IsRuntimeFailure(Exception exception) => exception is
+        Microsoft.ML.OnnxRuntimeGenAI.OnnxRuntimeGenAIException or Microsoft.ML.OnnxRuntime.OnnxRuntimeException or
+        DllNotFoundException or EntryPointNotFoundException or BadImageFormatException or IOException or
+        TypeInitializationException or System.Runtime.InteropServices.COMException;
 
     private static IReadOnlyList<WindowsMlMessage> CreateMessages(ProviderExecutionRequest request)
     {

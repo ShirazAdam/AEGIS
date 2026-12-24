@@ -296,6 +296,8 @@ Windows ML and Foundry Local can route local models through an ordered `Devices`
 
 Start-up inventories local model devices without loading models or registering providers. Enable `Aegis:LocalDevices:HealthProbeEnabled` to expose the authenticated `/health/local-devices` inference probe, separate from liveness and readiness. Use the [local-only live-validation mode](tools/Aegis.LiveValidation/README.md#local-device-checks) for operator-triggered registration and hardware verification.
 
+To opt a running API or sample host into Windows ML registration, set `Aegis:WindowsMl:RegisterInstalledExecutionProviders` before launching the host. Registration is deferred to the first inference or explicit inference probe and only registers already-installed certified providers. The CLI registration switches apply to the validation process, not to a separate host.
+
 ## Intelligent model routing
 
 `Aegis.Models` defines `IModelRouter`, `RoutingPolicy`, `ModelCapability` and `ModelSelection`; `Aegis.Providers` supplies the governed router. Register operator-supplied capability profiles with `AddAegisModelRouting(...)`. A profile is considered only when its provider is registered and advertises the exact model ID. GPT-5, Claude, Gemini, Llama and Phi family values are configuration labels only; they do not represent connected providers, confirmed model IDs or preloaded capability facts.
