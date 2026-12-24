@@ -1,4 +1,5 @@
 using System.Globalization;
+using Aegis.Providers;
 using Microsoft.Extensions.Configuration;
 
 namespace Aegis.LiveValidation;
@@ -68,6 +69,56 @@ public static class LiveValidationPlan
             WindowsMl(configuration, maxTokens),
             FoundryLocal(configuration, maxTokens)
         ];
+    }
+
+    public static IReadOnlyList<LiveCheck> BuildDevices(IConfiguration configuration)
+    {
+        var checks = new List<LiveCheck>();
+        var windows = WindowsMl(configuration, 8);
+        if (windows.IsConfigured)
+        {
+            var settings = new Dictionary<string, string?>(windows.Configuration, StringComparer.OrdinalIgnoreCase);
+            settings[P("Models:0:Devices:0")] = "Npu";
+            settings[P("Models:0:Devices:1")] = "Gpu";
+            settings[P("Models:0:Devices:2")] = "Cpu";
+            checks.Add(windows with { Configuration = settings });
+        }
+
+        var variants = configuration[Prefix + "FOUNDRYLOCAL_DEVICE_MODELS"]?.Split(',',
+            StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries) ?? [];
+        var endpoint = configuration[Prefix + "FOUNDRYLOCAL_ENDPOINT"];
+        if (variants.Length > 16 || variants.Distinct(StringComparer.OrdinalIgnoreCase).Count() != variants.Length ||
+            variants.Length != 0 && string.IsNullOrWhiteSpace(endpoint))
+        {
+            throw new ModelRosterValidationException("Use at most 16 unique cached Foundry Local device model IDs and provide the loopback endpoint.");
+        }
+
+        foreach (var variant in variants)
+        {
+            var separator = variant.LastIndexOf(':');
+            var device = separator <= 4 ? null : variant[..separator][^4..].ToLowerInvariant() switch
+            {
+                "-cpu" => "Cpu",
+                "-gpu" => "Gpu",
+                "-npu" => "Npu",
+                _ => null
+            };
+            if (device is null)
+            {
+                throw new ModelRosterValidationException("Foundry Local device checks require exact variant IDs ending in -cpu, -gpu or -npu before the version.");
+            }
+
+            var settings = Roster("foundry-local", variant, "Local");
+            settings[P("AuthMode")] = "None";
+            settings[P("Endpoint")] = endpoint;
+            settings[P("MaxOutputTokens")] = "8";
+            settings[P("MaxOutputTokensParameter")] = "max_tokens";
+            settings[P("Models:0:Devices:0")] = device;
+            settings[P($"Models:0:DeviceModelIds:{device}")] = variant;
+            checks.Add(new("FoundryLocal", null, settings, "foundry-local", variant, []));
+        }
+
+        return checks;
     }
 
     public static OidcCheck BuildOidc(IConfiguration configuration)

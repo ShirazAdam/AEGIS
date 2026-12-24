@@ -8,7 +8,7 @@ namespace Aegis.Providers;
 internal sealed class FoundryLocalDeviceProvider(
     ModelRosterProvider settings, OpenAiCompatibleProvider adapter, HttpClient client) : IExecutionProvider, ILocalDeviceRuntime
 {
-    private readonly Uri _catalogue = new(settings.Endpoint!, "models");
+    private readonly Uri _catalogue = new(settings.Endpoint!, "/v1/models");
     private const string ProbeInstruction = "You are a local device health probe.";
     private const string ProbePrompt = "Reply with OK.";
 
@@ -57,8 +57,9 @@ internal sealed class FoundryLocalDeviceProvider(
         try
         {
             using var catalogue = await client.GetFromJsonAsync<JsonDocument>(_catalogue, deadline.Token);
-            ids = catalogue!.RootElement.GetProperty("data").EnumerateArray()
-                .Select(item => item.GetProperty("id").GetString()!).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            ids = catalogue?.RootElement.GetProperty("data").EnumerateArray()
+                .Select(item => item.GetProperty("id").GetString()).OfType<string>()
+                .ToHashSet(StringComparer.OrdinalIgnoreCase) ?? throw new JsonException("The catalogue was empty.");
         }
         catch (Exception exception) when (exception is HttpRequestException or JsonException or InvalidOperationException or KeyNotFoundException ||
             exception is OperationCanceledException && !token.IsCancellationRequested)

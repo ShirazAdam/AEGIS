@@ -175,7 +175,7 @@ public sealed class WindowsMlProvider : IExecutionProvider, ILocalDeviceRuntime,
                     }
 
                     var start = Stopwatch.GetTimestamp();
-                    string? reason = "WindowsMlBusy";
+                    string? reason;
                     using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
                     deadline.CancelAfter(_timeout);
                     try

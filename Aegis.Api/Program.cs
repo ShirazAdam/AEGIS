@@ -168,6 +168,7 @@ if (modelRosterConfigured)
 {
     builder.Services.AddAegisModelRoster(builder.Configuration, provider => _ =>
         WindowsMlProvider.FromConfiguration(provider, builder.Configuration));
+    builder.Services.AddAegisLocalDeviceChecks();
 }
 else if (modelProviderSection.Exists())
 {

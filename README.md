@@ -294,6 +294,8 @@ There are no dedicated integrations for GitHub Copilot, Microsoft Copilot, Claud
 
 Windows ML and Foundry Local can route local models through an ordered `Devices` list, such as `["Npu", "Gpu", "Cpu"]`; the default is `["Cpu"]`. Windows ML uses the registered ONNX Runtime execution providers and needs `Aegis:WindowsMl:<provider-id>:ModelDirectory`. Foundry Local needs exact cached variant IDs under `DeviceModelIds` for the devices it serves. Existing generic loopback routes without a variant map are unchanged; Aegis cannot verify the device they use. Device fallback is allowed when a device is unavailable or loading fails before completion is submitted; uncertain generation is not retried. The selected device and known execution provider are recorded in the response, audit and dispatch trace.
 
+Start-up inventories local model devices without loading models or registering providers. Enable `Aegis:LocalDevices:HealthProbeEnabled` to expose the authenticated `/health/local-devices` inference probe, separate from liveness and readiness. Use the [local-only live-validation mode](tools/Aegis.LiveValidation/README.md#local-device-checks) for operator-triggered registration and hardware verification.
+
 ## Intelligent model routing
 
 `Aegis.Models` defines `IModelRouter`, `RoutingPolicy`, `ModelCapability` and `ModelSelection`; `Aegis.Providers` supplies the governed router. Register operator-supplied capability profiles with `AddAegisModelRouting(...)`. A profile is considered only when its provider is registered and advertises the exact model ID. GPT-5, Claude, Gemini, Llama and Phi family values are configuration labels only; they do not represent connected providers, confirmed model IDs or preloaded capability facts.

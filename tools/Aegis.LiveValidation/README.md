@@ -50,3 +50,8 @@ dotnet run --project tools\Aegis.LiveValidation
 ```
 
 Exit codes: `0` when every configured check completed (or nothing was configured), `1` when any configured check did not complete, `2` for invalid harness configuration. Each check makes exactly one request, with no retry and no fallback; a 120-second client timeout applies on top of the roster's 60-second provider timeout. Use least-privilege, low-quota credentials and remove them (`dotnet user-secrets clear --project tools\Aegis.LiveValidation`) afterwards.
+## Local device checks
+
+Run `dotnet run --project tools\Aegis.LiveValidation -- --devices` to enumerate the registered Windows ML execution providers and check local models only. This mode never runs the cloud or OIDC checks. Set `AEGIS_LIVE_WINML_MODEL_DIRECTORY` for a trusted, already-downloaded ONNX GenAI model. For Foundry Local 0.14, set `AEGIS_LIVE_FOUNDRYLOCAL_ENDPOINT` to the loopback `/v1/chat/completions` URL and `AEGIS_LIVE_FOUNDRYLOCAL_DEVICE_MODELS` to a comma-separated list of exact **cached** variant IDs, obtainable from `foundry cache list -o json`. Catalogue visibility alone does not prove that a model is cached or usable.
+
+The probe attempts each configured device independently with an eight-token cap. It reports status, execution provider, elapsed time and a bounded failure code, never generated text. No execution-provider registration is attempted by default. With `--devices`, an operator may explicitly add `--register-installed-eps` to register already-installed certified Windows ML providers, or `--download-eps` to allow Windows ML to install and register certified providers. Neither option changes the separate Foundry Local daemon.

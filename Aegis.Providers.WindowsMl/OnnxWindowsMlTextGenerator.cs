@@ -61,7 +61,7 @@ public sealed class OnnxWindowsMlTextGenerator : IWindowsMlTextGenerator, IDispo
                     var alias = WindowsMlDeviceCatalogue.GenAiName(ep);
                     configuration.AppendProvider(alias);
                     configuration.SetDecoderProviderOptionsHardwareDeviceType(alias, _device.Device.ToString());
-                    configuration.Overlay("""{"model":{"decoder":{"session_options":{"config_entries":{"session.disable_cpu_ep_fallback":"1"}}}}}""");
+                    configuration.Overlay("""{"model":{"decoder":{"session_options":{"session.disable_cpu_ep_fallback":"1"}}}}""");
                 }
                 _model = new Model(configuration);
             }

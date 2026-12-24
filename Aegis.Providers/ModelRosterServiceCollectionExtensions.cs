@@ -41,6 +41,8 @@ public static class ModelRosterServiceCollectionExtensions
                 }
 
                 services.AddSingleton(windowsMlFactory(provider));
+                services.AddSingleton<ILocalDeviceRuntime>(serviceProvider =>
+                    new DeviceRuntimeRegistration(provider.Id, serviceProvider));
                 continue;
             }
 
@@ -83,6 +85,11 @@ public static class ModelRosterServiceCollectionExtensions
                     ? serviceProvider.GetRequiredService<IAzureTokenCredentialFactory>()
                         .Create(provider.Id, provider.ManagedIdentityClientId)
                     : null));
+            if (provider.Kind == ModelProviderKind.Local && provider.Models.Any(model => model.DeviceModelIds.Count != 0))
+            {
+                services.AddSingleton<ILocalDeviceRuntime>(serviceProvider =>
+                    new DeviceRuntimeRegistration(provider.Id, serviceProvider));
+            }
         }
 
         services.AddSingleton(roster);
@@ -92,6 +99,16 @@ public static class ModelRosterServiceCollectionExtensions
         services.TryAddSingleton<RoleModelRouter>();
         services.TryAddSingleton<RoleRoutedModelExecutor>();
         return roster;
+    }
+
+    private sealed class DeviceRuntimeRegistration(string providerId, IServiceProvider services) : ILocalDeviceRuntime
+    {
+        public string ProviderId => providerId;
+
+        public ValueTask<IReadOnlyList<LocalDeviceCheck>> InspectAsync(ModelRosterModel model, bool infer, CancellationToken token) =>
+            services.GetServices<IExecutionProvider>().First(provider => provider.ProviderId == providerId) is ILocalDeviceRuntime runtime
+                ? runtime.InspectAsync(model, infer, token)
+                : ValueTask.FromResult<IReadOnlyList<LocalDeviceCheck>>(LocalDeviceChecks.Unreported());
     }
 
     private static string? ResolveCredential(ModelRosterProvider provider, IConfiguration configuration)
