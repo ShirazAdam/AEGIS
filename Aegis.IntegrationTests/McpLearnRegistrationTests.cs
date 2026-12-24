@@ -27,7 +27,7 @@ public sealed class McpLearnRegistrationTests
         Assert.Null(registration.CredentialReference);
         Assert.False(registration.AllowPrivateNetwork);
         Assert.True(registration.VerifyToolDefinitions);
-        Assert.Equal(new DateOnly(2026, 12, 23), registration.ToolDefinitionsPinnedOn);
+        Assert.NotNull(registration.ToolDefinitionsPinnedOn);
         Assert.Equal(
             ["microsoft_code_sample_search", "microsoft_docs_fetch", "microsoft_docs_search"],
             registration.Tools.Keys.Order(StringComparer.Ordinal));

@@ -79,7 +79,7 @@ The sample profiles are for local runs. For deployment templates (Windows Server
 
 ### Remote MCP sample
 
-[`mcp/microsoft-learn.appsettings.json`](mcp/microsoft-learn.appsettings.json) is an opt-in `Aegis:Mcp` section for the main API (not the samples host) that registers the public Microsoft Learn MCP server and grants its three read-only tools to `learn-research-agent` only. It is not loaded automatically, contains no credentials and refuses calls until its pinned schemas are refreshed from a live `tools/list`. See the [README](../README.md#recommended-server-microsoft-learn-api-1023).
+[`mcp/microsoft-learn.appsettings.json`](mcp/microsoft-learn.appsettings.json) is an opt-in `Aegis:Mcp` section for the main API (not the samples host) that registers the public Microsoft Learn MCP server and grants its three read-only tools to `learn-research-agent` only. It is not loaded automatically, contains no credentials and refuses calls if the advertised schemas no longer match the pins. See the [refresh procedure](../README.md#recommended-server-microsoft-learn-api-1023).
 
 ### Windows ML on-device setup
 

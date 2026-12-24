@@ -27,6 +27,8 @@ Settings come only from environment variables or .NET user secrets (`UserSecrets
 
 The OIDC check fetches `{issuer}/.well-known/openid-configuration` over HTTPS, requires the document's `issuer` to match and at least one signing key, and, when a token is supplied, reports only whether it validated and the exception type if not. No claims are printed.
 
+For Microsoft Entra discovery, use `https://login.microsoftonline.com/<tenant-id>/v2.0`; the `/common` discovery document advertises an issuer template rather than an exact issuer. Set `AEGIS_LIVE_OIDC_AUDIENCE` to a placeholder for discovery-only checks and omit `AEGIS_LIVE_OIDC_TOKEN` from both the environment and user secrets. For token validation, use the intended application's actual audience.
+
 ## Running
 
 From the repository root:
