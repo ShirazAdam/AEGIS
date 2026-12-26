@@ -67,6 +67,10 @@ Scale to 5 and then 10 silos (AKS replicas, App Service instance count, more VMs
 
 Expected: membership converges within the probe timeouts. Killing a minority leaves the cluster serving. SQL contention on membership, reminders and audit appends stays within limits; watch for deadlocks in `ExecutionAuditEvents` (fixed for concurrent different-execution appends in 1.0.13) and for lease renewal latency. Ledger invariants are unchanged at any size.
 
+### 5. Backup and restore
+
+Follow the [backup and restore runbook](BACKUP-RESTORE-RUNBOOK.md): Azure SQL point-in-time or geo-restore, or a full and log restore on SQL Server VMs, to a new database, then the post-restore checks. Expected: the same recovery-ledger outcomes as above; restored `Dispatching` work becomes `Uncertain` after its restored lease and is never resent; acknowledged outbox rows are not republished. A local rehearsal passed (API 1.0.34); target deployments have not been rehearsed.
+
 ## Target-specific limits
 
 - **ACI**: no rolling upgrade, no disruption budget, no in-container managed identity in a virtual network. Restarts are per container group.
