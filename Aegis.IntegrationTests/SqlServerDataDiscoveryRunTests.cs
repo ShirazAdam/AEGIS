@@ -210,7 +210,7 @@ public sealed partial class SqlServerDataCatalogueTests
         }
     }
 
-    private static async Task<(GovernedDataDiscovery Service, Guid ExecutionId)> DiscoveryManagerAsync(
+    internal static async Task<(GovernedDataDiscovery Service, Guid ExecutionId)> DiscoveryManagerAsync(
         Guid tenantId, DataSourceReference[] sources, SqlServerDataCatalogue store, IAuditEventStore audit,
         IDataConnector connector, bool allowManage = true)
     {
@@ -227,14 +227,14 @@ public sealed partial class SqlServerDataCatalogueTests
             new GovernanceDataAuthorisation(scopes, authorisation, audit), authorisation), scope.ExecutionId);
     }
 
-    private static async Task<DataDiscoveryRun> ExecuteRunAsync(GovernedDataDiscovery service, DataAccessScope scope,
+    internal static async Task<DataDiscoveryRun> ExecuteRunAsync(GovernedDataDiscovery service, DataAccessScope scope,
         DataSourceReference source)
     {
         var run = await service.StartAsync(scope, source, Guid.NewGuid());
         return await service.ExecuteAsync(scope, source, run.RunId);
     }
 
-    private sealed class RunConnector(Func<DataConnectorDiscoveryRequest, CancellationToken,
+    internal sealed class RunConnector(Func<DataConnectorDiscoveryRequest, CancellationToken,
         ValueTask<DataConnectorDiscoveryBatch>> discover) : IDataConnector
     {
         public string ConnectorId => "sqlserver";
