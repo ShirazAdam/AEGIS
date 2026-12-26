@@ -67,6 +67,28 @@ public sealed class SqlServerGraphOutboxTests
     }
 
     [IsolatedOutboxSqlFact]
+    public async Task ClaimIgnoresASerialisableIsolationLevelLeftOnAPooledConnection()
+    {
+        var connectionString = Environment.GetEnvironmentVariable("AEGIS_OUTBOX_TEST_SQLSERVER_CONNECTION_STRING")!;
+        var graph = new SqlServerExecutionGraph(connectionString);
+        await graph.MigrateAsync();
+        var tenant = Guid.NewGuid();
+        await graph.AddNodeAsync(ExecutionNode.Create(tenant, ExecutionNodeType.Goal, "pooled isolation"));
+        // Goal submission and graph writes commit SERIALIZABLE transactions on the same pool; SQL Server keeps that
+        // isolation level on the pooled session, where READPAST is rejected.
+        await using (var connection = new SqlConnection(new SqlConnectionStringBuilder(connectionString).ConnectionString))
+        {
+            await connection.OpenAsync();
+            await using var transaction = (SqlTransaction)await connection.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+            await transaction.CommitAsync();
+        }
+
+        var store = new SqlServerGraphOutboxStore(connectionString);
+        var claim = Assert.IsType<GraphOutboxClaim>(await store.ClaimAsync(tenant, "worker", TimeSpan.FromMinutes(1)));
+        Assert.True(await store.AcknowledgeAsync(tenant, claim.Message.OutboxId, claim.LeaseToken));
+    }
+
+    [IsolatedOutboxSqlFact]
     public async Task BackoffDeadLetterRequeueAndAcknowledgedRetentionPreserveMessageIdentity()
     {
         var connectionString = Environment.GetEnvironmentVariable("AEGIS_OUTBOX_TEST_SQLSERVER_CONNECTION_STRING")!;

@@ -61,6 +61,8 @@ public sealed class SqlServerGraphOutboxStore : IGraphOutboxStore
         await connection.OpenAsync(cancellationToken);
         await using var command = new SqlCommand(
             $$"""
+            -- Pooled sessions can retain SERIALIZABLE from earlier transactions; READPAST requires READ COMMITTED.
+            SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
             DECLARE @Now datetimeoffset(7) = CAST(SYSUTCDATETIME() AS datetimeoffset(7));
             UPDATE TOP (100) dbo.ExecutionGraphOutbox WITH (UPDLOCK, READPAST, READCOMMITTEDLOCK, ROWLOCK)
             SET DeadLetteredAt = @Now, DeadLetterToken = NEWID(),

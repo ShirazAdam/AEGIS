@@ -13,7 +13,7 @@ namespace Aegis.IntegrationTests;
 public sealed partial class SqlServerDataCatalogueTests
 {
     private const string ConnectionStringVariable = "AEGIS_SQLSERVER_CONNECTION_STRING";
-    private const string SubjectId = "catalogue-user";
+    internal const string SubjectId = "catalogue-user";
 
     [SqlServerFact]
     public async Task CatalogueWritesAreVersionedIdempotentTenantIsolatedAndAudited()
@@ -219,10 +219,10 @@ public sealed partial class SqlServerDataCatalogueTests
         return connectionString;
     }
 
-    private static DataCatalogueWriteContext Context(Guid tenantId, Guid executionId) =>
+    internal static DataCatalogueWriteContext Context(Guid tenantId, Guid executionId) =>
         new(tenantId, executionId, SubjectId, Guid.NewGuid());
 
-    private static DataAsset Asset(Guid tenantId, DataSourceReference source, Guid assetId, string name, Guid? upstreamId)
+    internal static DataAsset Asset(Guid tenantId, DataSourceReference source, Guid assetId, string name, Guid? upstreamId)
     {
         // Sub-second ticks and an offset prove the stored timestamp round-trips into the same digest.
         var provenance = new DataMetadataProvenance(

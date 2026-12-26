@@ -47,4 +47,4 @@ Key Vault secret names use `--` in place of `:` (for example `Aegis--AgentSessio
 | `install-service.ps1` | Parses with no errors; not executed. |
 | `DeploymentHostingTests` | Checks the new settings and that every artefact keeps the goal worker gate closed and contains no password or account key. |
 
-See [the failure-testing runbook](../docs/FAILURE-TESTING-RUNBOOK.md) for partition, SQL failover, silo kill and scale tests per target.
+See [the failure-testing runbook](../docs/FAILURE-TESTING-RUNBOOK.md) for partition, SQL failover, silo kill and scale tests per target. See [the backup and restore runbook](../docs/BACKUP-RESTORE-RUNBOOK.md) for database backup, restore and post-restore checks; keep `Orleans__ServiceId` unchanged and use a new `Orleans__ClusterId` for a restored environment.
